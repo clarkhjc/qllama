@@ -15,17 +15,11 @@ to the **llama.cpp 0.9.0** C API. Metal accelerated, streaming and fully offline
 
 ## Screenshots
 
-| Chat · light | Chat · dark |
+| Chat | Settings |
 | --- | --- |
-| ![Chat in the light theme](docs/screenshots/chat-light.png) | ![Chat in the dark theme](docs/screenshots/chat-dark.png) |
+| ![Chat in the dark theme](docs/screenshots/chat-dark.png) | ![Settings dialog](docs/screenshots/settings-dark.png) |
 
-| Chat · pink | Settings |
-| --- | --- |
-| ![Chat in the pink theme](docs/screenshots/chat-pink.png) | ![Settings dialog](docs/screenshots/settings-light.png) |
-
-| Settings · dark | Model manager |
-| --- | --- |
-| ![Settings dialog in the dark theme](docs/screenshots/settings-dark.png) | ![Model manager](docs/screenshots/model-manager.png) |
+![Model manager](docs/screenshots/model-manager.png)
 
 ## Requirements
 
