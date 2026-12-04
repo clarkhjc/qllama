@@ -13,6 +13,20 @@ to the **llama.cpp 0.9.0** C API. Metal accelerated, streaming and fully offline
 - Three themes (light / dark / pink) and live Chinese / English switching
 - Status-bar system monitor and file logging; `./pack.sh` builds a DMG, with GitHub Actions automation
 
+## Screenshots
+
+| Chat · light | Chat · dark |
+| --- | --- |
+| ![Chat in the light theme](docs/screenshots/chat-light.png) | ![Chat in the dark theme](docs/screenshots/chat-dark.png) |
+
+| Chat · pink | Settings |
+| --- | --- |
+| ![Chat in the pink theme](docs/screenshots/chat-pink.png) | ![Settings dialog](docs/screenshots/settings-light.png) |
+
+| Settings · dark | Model manager |
+| --- | --- |
+| ![Settings dialog in the dark theme](docs/screenshots/settings-dark.png) | ![Model manager](docs/screenshots/model-manager.png) |
+
 ## Requirements
 
 - macOS / Apple Silicon (Metal; macOS only for now)

@@ -44,7 +44,7 @@
       <widget class="QWidget" name="sessionPanel">
        <property name="minimumSize">
         <size>
-         <width>170</width>
+         <width>150</width>
          <height>0</height>
         </size>
        </property>
@@ -142,14 +142,17 @@
            <enum>QFrame::Shape::NoFrame</enum>
           </property>
           <layout class="QHBoxLayout" name="modelRowLayout">
+           <property name="spacing">
+            <number>4</number>
+           </property>
            <property name="leftMargin">
-            <number>10</number>
+            <number>6</number>
            </property>
            <property name="topMargin">
             <number>6</number>
            </property>
            <property name="rightMargin">
-            <number>10</number>
+            <number>6</number>
            </property>
            <property name="bottomMargin">
             <number>6</number>
@@ -182,7 +185,7 @@
             <widget class="QLineEdit" name="modelPath">
              <property name="minimumSize">
               <size>
-               <width>300</width>
+               <width>90</width>
                <height>0</height>
               </size>
              </property>

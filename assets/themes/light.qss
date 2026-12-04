@@ -648,3 +648,8 @@ QDialog#ConfigDialog #configCancelBtn {
 QDialog#ConfigDialog QScrollBar:vertical {
     width: 10px;
 }
+
+/* Compact model-bar buttons so the full toolbar fits on 1280-wide displays */
+QFrame#modelBar QPushButton {
+    padding: 6px 10px;
+}

@@ -175,6 +175,12 @@ ModelManageDialog::ModelManageDialog(const AppConfig & config, QWidget * parent)
     ui.copyBtn->setEnabled(false);
     ui.downloadBtn->setEnabled(false);
 
+    // Debug/screenshot: QLLAMA_MODELS_SEARCH pre-fills the search box before the initial refresh
+    const QByteArray testSearch = qgetenv("QLLAMA_MODELS_SEARCH");
+    if (!testSearch.isEmpty()) {
+        ui.searchEdit->setText(QString::fromUtf8(testSearch));
+    }
+
     // Fetch once when the page opens
     QTimer::singleShot(200, this, &ModelManageDialog::onRefresh);
 

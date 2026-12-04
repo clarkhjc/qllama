@@ -33,6 +33,7 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QScrollBar>
 #include <QSettings>
 #include <QShowEvent>
@@ -192,6 +193,18 @@ MainWindow::MainWindow(bool selfTest, const QString & selfTestPrompt, const QStr
     : QMainWindow(parent), m_selfTest(selfTest), m_selfTestPrompt(selfTestPrompt), m_selfTestImages(selfTestImages) {
     ui.setupUi(this); // UI layout is in ui/mainwindow.ui (edited with Qt Designer)
     setWindowIcon(QIcon(":/assets/icons/appicon.png"));
+
+    // Fit the initial window into the available screen area, otherwise the right side of the
+    // model bar (and other content) ends up off-screen on smaller laptop displays.
+    if (const QScreen * scr = screen()) {
+        const QRect avail = scr->availableGeometry();
+        const QSize fitted(qMin(width(), qMax(720, avail.width() - 40)),
+                           qMin(height(), qMax(480, avail.height() - 80)));
+        if (fitted != size()) {
+            resize(fitted);
+        }
+        move(avail.center() - QPoint(fitted.width() / 2, fitted.height() / 2));
+    }
     m_config.theme = Theme::currentName(); // Startup theme is applied by main(); sync it into the config here
     m_config.language = I18n::current();   // Startup language is likewise applied by main()
     if (qEnvironmentVariableIsSet("QLLAMA_TEST_CTX")) {
@@ -478,7 +491,20 @@ void MainWindow::onManageModels() {
             qInfo().noquote() << "MODELPATH SET:" << ui.modelPath->text();
         }
     });
+    // Debug/screenshot: QLLAMA_MODELS_SCREENSHOT=<path> captures the page once the list has
+    // loaded, then exits the app (used to refresh the README screenshots).
+    const bool modelsScreenshot = qEnvironmentVariableIsSet("QLLAMA_MODELS_SCREENSHOT");
+    if (modelsScreenshot) {
+        QTimer::singleShot(6000, &dlg, [&dlg] {
+            dlg.grab().save(qEnvironmentVariable("QLLAMA_MODELS_SCREENSHOT"));
+            dlg.accept();
+        });
+    }
     dlg.exec();
+    if (modelsScreenshot) {
+        close(); // Stop the worker thread through closeEvent before quitting
+        QCoreApplication::exit(0);
+    }
 }
 
 // If the model's directory contains mmproj*.gguf, auto-fill the projection model path.
@@ -714,7 +740,7 @@ void MainWindow::initSessions(bool persist) {
         startNewSession();
     }
     qInfo().noquote() << "SESSIONS: directory" << m_store.dir() << "sessions:" << m_store.sessions().size()
-                      << "个会话，当前" << m_currentSessionId;
+                      << "current:" << m_currentSessionId;
 }
 
 void MainWindow::refreshSessionList() {
@@ -1757,6 +1783,8 @@ void MainWindow::showEvent(QShowEvent * event) {
         geometryDumped = true;
         // Debug: with QLLAMA_DUMP_GEOMETRY=1, print key widget geometry
         if (qEnvironmentVariableIsSet("QLLAMA_DUMP_GEOMETRY")) {
+            qInfo().noquote() << "WINDOW size:" << size() << "min:" << minimumSizeHint()
+                              << "hint:" << sizeHint() << "screen:" << screen()->availableGeometry();
             qInfo().noquote() << "GEOM input:" << ui.input->geometry()
                               << "| sendBtn:" << ui.sendBtn->geometry()
                               << "| stopBtn:" << ui.stopBtn->geometry()
