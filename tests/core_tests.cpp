@@ -1,0 +1,226 @@
+#include "chat/Markdown.h"
+#include "common/I18n.h"
+#include "session/SessionStore.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QSaveFile>
+#include <QTemporaryDir>
+
+#include <cstdio>
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool condition, const char * message) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        g_failures++;
+    }
+}
+
+void testMarkdownPipeFallback() {
+    // Regression: for a line starting with | whose next line is not a table separator, the old implementation neither matched a table
+    // nor consumed the line (the paragraph loop skipped it), causing an infinite loop in toHtml.
+    const QString html = Markdown::toHtml(QStringLiteral("| col1 | col2 |\nplain text"));
+    check(html.contains(QStringLiteral("col1")), "pipe line must be rendered, not skipped forever");
+    check(html.contains(QStringLiteral("plain text")), "text after pipe line must be rendered");
+
+    const QString onlyPipes = Markdown::toHtml(QStringLiteral("| a |\n| b |"));
+    check(onlyPipes.contains(QStringLiteral("| a |")) && onlyPipes.contains(QStringLiteral("| b |")),
+          "consecutive non-table pipe lines must all be consumed");
+}
+
+void testMarkdownEscaping() {
+    const QString html = Markdown::toHtml(QStringLiteral(
+        "<img src=\"file:///tmp/example.png\">\n\n"
+        "[unsafe](file:///tmp/example.txt) [safe](https://example.com?a=1&b=2)"));
+
+    check(html.contains(QStringLiteral("&lt;img")), "raw HTML must be escaped");
+    check(!html.contains(QStringLiteral("<img")), "raw img element must not pass through");
+    check(!html.contains(QStringLiteral("<a href=\"file:")), "file links must not be clickable");
+    check(html.contains(QStringLiteral("<a href=\"https://example.com")),
+          "https links must remain clickable");
+}
+
+void testAtomicDownloadReplacement() {
+    // Regression: downloads must write to a temp file first and must not damage an existing old model on failure/mirror switch;
+    // the target is replaced atomically only after a complete write. This directly verifies QSaveFile's cancel and retry behavior.
+    QTemporaryDir tmp;
+    check(tmp.isValid(), "temporary directory must be created for download test");
+    if (!tmp.isValid()) {
+        return;
+    }
+
+    const QString path = tmp.filePath(QStringLiteral("model.gguf"));
+    QFile original(path);
+    check(original.open(QIODevice::WriteOnly), "old model must be writable");
+    check(original.write("old-model") == 9, "old model must be written");
+    original.close();
+
+    QSaveFile download(path);
+    check(download.open(QIODevice::WriteOnly), "download temp file must open");
+    check(download.write("partial") == 7, "partial download must be written");
+    download.cancelWriting(); // Simulate a network failure / mirror switch
+
+    QFile untouched(path);
+    check(untouched.open(QIODevice::ReadOnly), "old model must still exist after cancel");
+    check(untouched.readAll() == QByteArray("old-model"),
+          "failed download must not modify the existing model");
+    untouched.close();
+
+    // A mirror retry creates a new QSaveFile (the same object cannot be reopened after cancelWriting)
+    QSaveFile retry(path);
+    check(retry.open(QIODevice::WriteOnly), "a fresh QSaveFile must open for the mirror retry");
+    check(retry.write("new-model") == 9, "mirror download must be written");
+    check(retry.commit(), "successful download must replace the target atomically");
+
+    QFile replaced(path);
+    check(replaced.open(QIODevice::ReadOnly), "replaced model must be readable");
+    check(replaced.readAll() == QByteArray("new-model"),
+          "successful download must replace the old model");
+}
+
+void testSessionRoundTrip() {
+    QTemporaryDir tmp;
+    check(tmp.isValid(), "temporary session directory must be created");
+    if (!tmp.isValid()) {
+        return;
+    }
+
+    Session input;
+    input.meta.id = QStringLiteral("round-trip");
+    input.meta.title = QStringLiteral("Round Trip");
+    input.meta.createdAt = QDateTime::currentDateTimeUtc();
+    input.meta.updatedAt = input.meta.createdAt;
+    input.titleManual = true;
+    input.contextSummary = QStringLiteral("summary");
+    input.messages = {
+        {QStringLiteral("user").toStdString(), QStringLiteral("hello").toStdString(),
+         {QStringLiteral("/tmp/image.png").toStdString()}},
+        {QStringLiteral("assistant").toStdString(), QStringLiteral("world").toStdString(), {}},
+    };
+    input.messages[0].timestampMs = 1720000000123LL;
+    input.messages[1].timestampMs = 1720000000456LL;
+
+    SessionStore writer(tmp.path());
+    check(writer.save(input), "session save must succeed");
+
+    SessionStore reader(tmp.path());
+    reader.reload();
+    check(reader.sessions().size() == 1, "saved session must appear after reload");
+
+    Session output;
+    check(reader.load(input.meta.id, output), "saved session must load");
+    check(output.meta.title == input.meta.title, "session title must round-trip");
+    check(output.contextSummary == input.contextSummary, "summary must round-trip");
+    check(output.messages.size() == 2, "messages must round-trip");
+    check(output.messages.size() == 2
+              && output.messages[0].imagePaths.size() == 1,
+          "image paths must round-trip");
+    check(output.messages.size() == 2
+              && output.messages[0].timestampMs == input.messages[0].timestampMs
+              && output.messages[1].timestampMs == input.messages[1].timestampMs,
+          "message timestamps must round-trip");
+
+    check(QFile::remove(QDir(tmp.path()).filePath(QStringLiteral("index.json"))),
+          "index must be removable for recovery test");
+    SessionStore recovered(tmp.path());
+    recovered.reload();
+    check(recovered.sessions().size() == 1, "session index must be rebuilt from session files");
+
+    const QString blockedPath = tmp.filePath(QStringLiteral("not-a-directory"));
+    QFile blocker(blockedPath);
+    check(blocker.open(QIODevice::WriteOnly), "blocker file must be created");
+    blocker.close();
+    SessionStore broken(blockedPath);
+    check(!broken.save(input), "save must fail when the session directory is not writable");
+}
+
+void testSessionRemove() {
+    QTemporaryDir tmp;
+    check(tmp.isValid(), "temporary session directory must be created for remove test");
+    if (!tmp.isValid()) {
+        return;
+    }
+
+    Session session;
+    session.meta.id = QStringLiteral("remove-me");
+    session.meta.title = QStringLiteral("Remove Me");
+    session.meta.createdAt = session.meta.updatedAt = QDateTime::currentDateTimeUtc();
+
+    SessionStore store(tmp.path());
+    check(store.save(session), "session must save before remove");
+    check(store.remove(session.meta.id), "session remove must succeed");
+    check(store.sessions().isEmpty(), "removed session must disappear from the index");
+
+    SessionStore reloaded(tmp.path());
+    reloaded.reload();
+    check(reloaded.sessions().isEmpty(), "removed session must stay gone after reload");
+
+    // Regression: remove() must not return true when the index write fails (the old implementation ignored writeIndex's return value).
+    const QString blockedPath = tmp.filePath(QStringLiteral("blocked"));
+    QFile blocker(blockedPath);
+    check(blocker.open(QIODevice::WriteOnly), "blocker file must be created for remove test");
+    blocker.close();
+    SessionStore broken(blockedPath);
+    check(!broken.remove(QStringLiteral("missing")),
+          "remove must report failure when the index cannot be written");
+}
+
+void testSessionRejectsUnsafeIds() {
+    // Regression: session IDs are concatenated directly into file names; a corrupted/tampered index must not read or write files outside the sessions directory.
+    QTemporaryDir tmp;
+    check(tmp.isValid(), "temporary directory must be created for unsafe id test");
+    if (!tmp.isValid()) {
+        return;
+    }
+
+    SessionStore store(tmp.path());
+    Session evil;
+    evil.meta.id = QStringLiteral("../escape");
+    evil.meta.createdAt = evil.meta.updatedAt = QDateTime::currentDateTimeUtc();
+    check(!store.save(evil), "save must reject path traversal ids");
+    check(!store.load(QStringLiteral("../escape"), evil), "load must reject path traversal ids");
+    check(!store.remove(QStringLiteral("../escape")), "remove must reject path traversal ids");
+
+    Session badAbsolute;
+    badAbsolute.meta.id = QStringLiteral("/tmp/qllama-evil");
+    badAbsolute.meta.createdAt = badAbsolute.meta.updatedAt = QDateTime::currentDateTimeUtc();
+    check(!store.save(badAbsolute), "save must reject absolute paths in ids");
+    check(store.sessions().isEmpty(), "unsafe ids must not enter the session index");
+}
+
+void testI18nUniqueTranslations() {
+    // Regression: two different Chinese strings once mapped to the same English "Generating…".
+    // A reverse dictionary (English->Chinese) can keep only one value per duplicate, making translations nondeterministic;
+    // ensuring unique forward translations keeps the reverse mapping stable.
+    I18n::setLanguage(QStringLiteral("en"));
+    const QString header = I18n::t(QStringLiteral("正在生成…"));
+    const QString status = I18n::t(QStringLiteral("生成中……"));
+    check(header != status, "distinct Chinese strings must have distinct English translations");
+    I18n::setLanguage(QStringLiteral("zh"));
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    QCoreApplication app(argc, argv);
+    I18n::setLanguage(QStringLiteral("zh"));
+
+    testMarkdownPipeFallback();
+    testMarkdownEscaping();
+    testAtomicDownloadReplacement();
+    testSessionRoundTrip();
+    testSessionRemove();
+    testSessionRejectsUnsafeIds();
+    testI18nUniqueTranslations();
+
+    if (g_failures == 0) {
+        std::puts("qllama core tests: PASS");
+    }
+    return g_failures == 0 ? 0 : 1;
+}

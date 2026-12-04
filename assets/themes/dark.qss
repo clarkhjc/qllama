@@ -1,0 +1,651 @@
+/* ============================================================
+   qllama theme · dark
+   All widget styling lives in this file; chat HTML, avatars and icon tinting are in src/Theme.cpp
+   ============================================================ */
+
+QWidget {
+    font-size: 13px;
+    color: #e4e4ee;
+}
+
+/* -- Window and containers: dark gradient background with translucent light cards -- */
+QMainWindow, QDialog {
+    background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
+                                stop: 0 #25263a, stop: 1 #14151f);
+}
+
+#centralwidget {
+    background: transparent;
+}
+
+/* -- Glass cards (model bar / chat view / input) -- */
+QFrame#modelBar {
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 14px;
+}
+
+/* System monitor info (permanently on the right side of the status bar) */
+#monitorLabel, #contextLabel {
+    color: #a6a6bc;
+    font-size: 12px;
+    padding-right: 8px;
+}
+
+/* Status-bar "Compress" button */
+#compressBtn {
+    border: none;
+    background: transparent;
+    color: #a6a6bc;
+    padding: 1px 8px;
+    font-size: 11px;
+    border-radius: 6px;
+}
+
+#compressBtn:hover {
+    background: rgba(143, 168, 255, 0.18);
+    color: #c0d0ff;
+}
+
+#compressBtn:disabled {
+    color: rgba(166, 166, 188, 0.35);
+}
+
+/* Settings page hint text */
+#basicHint {
+    color: #7c7c94;
+    font-size: 12px;
+}
+
+/* Model status dot: state = idle / loading / ok / error */
+QLabel#statusDot {
+    font-size: 13px;
+    color: #7c7c94;
+}
+
+QLabel#statusDot[state="loading"] {
+    color: #f5a623;
+}
+
+QLabel#statusDot[state="ok"] {
+    color: #2ecc71;
+}
+
+QLabel#statusDot[state="error"] {
+    color: #e5484d;
+}
+
+QTextBrowser {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 16px;
+    padding: 12px;
+    font-size: 15px;
+    selection-background-color: #6f8cff;
+}
+
+QTextEdit {
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 14px;
+    padding: 8px 10px;
+    font-size: 14px;
+    selection-background-color: #6f8cff;
+}
+
+QTextEdit:focus {
+    border: 1px solid #8fa8ff;
+    background: rgba(255, 255, 255, 0.12);
+}
+
+/* -- Image attachment thumbnails -- */
+QPushButton[objectName="thumbBtn"] {
+    border: 2px solid rgba(255, 255, 255, 0.18);
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.08);
+    padding: 0;
+}
+
+QPushButton[objectName="thumbBtn"]:hover {
+    border: 2px solid #ff6b6b;
+    background: rgba(255, 255, 255, 0.14);
+}
+
+/* -- Single-line inputs and spin boxes -- */
+QLineEdit, QSpinBox, QDoubleSpinBox {
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    padding: 5px 10px;
+    selection-background-color: #6f8cff;
+}
+
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+    border: 1px solid #8fa8ff;
+    background: rgba(255, 255, 255, 0.12);
+}
+
+/* -- Spin box arrows: wider button area and larger arrows (replace the tiny native macOS arrows) -- */
+QSpinBox, QDoubleSpinBox {
+    min-height: 26px;
+    padding-right: 30px;
+}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 24px;
+    height: 12px;
+    margin: 1px 3px 0 0;
+    border: none;
+    border-top-right-radius: 7px;
+    background: rgba(255, 255, 255, 0.08);
+}
+
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 24px;
+    height: 12px;
+    margin: 0 3px 1px 0;
+    border: none;
+    border-bottom-right-radius: 7px;
+    background: rgba(255, 255, 255, 0.08);
+}
+
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background: rgba(143, 168, 255, 0.25);
+}
+
+QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed,
+QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {
+    background: rgba(143, 168, 255, 0.40);
+}
+
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    width: 11px;
+    height: 11px;
+    image: url(:/assets/icons/chevron-up-dark.svg);
+}
+
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    width: 11px;
+    height: 11px;
+    image: url(:/assets/icons/chevron-down-dark.svg);
+}
+
+/* -- Buttons -- */
+QPushButton {
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 9px;
+    padding: 6px 14px;
+    background: rgba(255, 255, 255, 0.08);
+    color: #e4e4ee;
+    font-weight: 500;
+}
+
+QPushButton:hover {
+    background: rgba(255, 255, 255, 0.15);
+}
+
+QPushButton:pressed {
+    background: rgba(255, 255, 255, 0.05);
+}
+
+QPushButton:disabled {
+    background: rgba(255, 255, 255, 0.04);
+    color: rgba(228, 228, 238, 0.32);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+/* Primary buttons: indigo -> violet gradient */
+#loadBtn, #sendBtn {
+    border: none;
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+                                stop: 0 #6f8cff, stop: 1 #a06bff);
+    color: white;
+    font-weight: 600;
+}
+
+#loadBtn:hover, #sendBtn:hover {
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+                                stop: 0 #85a0ff, stop: 1 #b07fff);
+}
+
+#loadBtn:pressed, #sendBtn:pressed {
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+                                stop: 0 #5a78f0, stop: 1 #8a5bf0);
+}
+
+#loadBtn:disabled, #sendBtn:disabled {
+    background: rgba(139, 91, 255, 0.30);
+    color: rgba(255, 255, 255, 0.55);
+}
+
+/* Stop button: warm red */
+#stopBtn {
+    border: none;
+    background: rgba(255, 92, 92, 0.85);
+    color: white;
+    font-weight: 600;
+}
+
+#stopBtn:hover {
+    background: rgba(255, 92, 92, 1);
+}
+
+#stopBtn:disabled {
+    background: rgba(255, 92, 92, 0.25);
+    color: rgba(255, 255, 255, 0.55);
+}
+
+/* -- Theme switch buttons (Settings > Performance and UI) -- */
+#themeLightBtn, #themeDarkBtn, #themePinkBtn, #langZhBtn, #langEnBtn {
+    padding: 6px 16px;
+}
+
+#themeLightBtn:checked, #themeDarkBtn:checked, #themePinkBtn:checked, #langZhBtn:checked, #langEnBtn:checked {
+    border: none;
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+                                stop: 0 #6f8cff, stop: 1 #a06bff);
+    color: white;
+    font-weight: 600;
+}
+
+#themeLightBtn:hover:!checked, #themeDarkBtn:hover:!checked, #themePinkBtn:hover:!checked, #langZhBtn:hover:!checked, #langEnBtn:hover:!checked {
+    border: 1px solid #8fa8ff;
+    color: #8fa8ff;
+}
+
+/* -- Status bar -- */
+QStatusBar {
+    background: transparent;
+    color: #a6a6bc;
+}
+
+QStatusBar::item {
+    border: none;
+}
+
+/* -- Group boxes (advanced settings sections) -- */
+QGroupBox {
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+    margin-top: 12px;
+    padding-top: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    font-weight: 600;
+    color: #c8c8d8;
+}
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 12px;
+    padding: 0 6px;
+    color: #8fa8ff;
+}
+
+/* -- Tabs (settings dialog) -- */
+QTabWidget::pane {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    top: -1px;
+}
+
+QTabBar::tab {
+    background: transparent;
+    color: #a6a6bc;
+    padding: 8px 22px;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    margin-right: 2px;
+}
+
+QTabBar::tab:selected {
+    background: rgba(255, 255, 255, 0.10);
+    color: #8fa8ff;
+    font-weight: 600;
+}
+
+QTabBar::tab:hover:!selected {
+    background: rgba(255, 255, 255, 0.06);
+}
+
+/* -- Settings scroll area (scrolls when content is tall; bottom buttons stay visible) -- */
+QScrollArea {
+    background: transparent;
+    border: none;
+}
+
+QScrollArea > QWidget > QWidget {
+    background: transparent;
+}
+
+/* -- Check boxes -- */
+QCheckBox {
+    spacing: 8px;
+}
+
+QCheckBox::indicator {
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.30);
+    background: rgba(255, 255, 255, 0.08);
+}
+
+QCheckBox::indicator:hover {
+    border: 1px solid #8fa8ff;
+}
+
+QCheckBox::indicator:checked {
+    border: none;
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+                                stop: 0 #6f8cff, stop: 1 #a06bff);
+    image: url(:/assets/icons/check-white.svg);
+}
+
+QCheckBox::indicator:disabled {
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+/* -- Progress bar (model downloads) -- */
+QProgressBar {
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 8px;
+    height: 16px;
+    text-align: center;
+    color: #a6a6bc;
+}
+
+QProgressBar::chunk {
+    border-radius: 7px;
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 0,
+                                stop: 0 #6f8cff, stop: 1 #a06bff);
+}
+
+/* -- Scroll bars -- */
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 2px;
+}
+
+QScrollBar::handle:vertical {
+    background: rgba(255, 255, 255, 0.20);
+    border-radius: 4px;
+    min-height: 30px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: rgba(255, 255, 255, 0.38);
+}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: none;
+    height: 0;
+}
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 8px;
+    margin: 2px;
+}
+
+QScrollBar::handle:horizontal {
+    background: rgba(255, 255, 255, 0.20);
+    border-radius: 4px;
+    min-width: 30px;
+}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: none;
+    width: 0;
+}
+
+/* -- Model manager table -- */
+QTableWidget, QTableView {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 10px;
+    gridline-color: rgba(255, 255, 255, 0.06);
+    font-size: 13px;
+    alternate-background-color: rgba(255, 255, 255, 0.03);
+}
+
+QTableWidget::item, QTableView::item {
+    padding: 5px 8px;
+}
+
+QTableWidget::item:selected, QTableView::item:selected {
+    background: rgba(111, 140, 255, 0.30);
+    color: #f0f0f8;
+}
+
+QHeaderView::section {
+    background: #2b2c3d;
+    color: #d8d8e6;
+    padding: 7px 8px;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+    font-weight: 600;
+}
+
+/* -- Tooltips -- */
+QToolTip {
+    background: #101019;
+    color: #f2f2f7;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 7px;
+    padding: 5px 9px;
+}
+
+/* Model list hover description (custom opaque popup) */
+#modelHoverTip {
+    background: #101019;
+    color: #f2f2f7;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    padding: 9px 12px;
+    font-size: 12px;
+}
+
+/* -- Message boxes (opaque background; they are not translucent windows) -- */
+QMessageBox {
+    background: #232432;
+}
+
+/* -- Session sidebar -- */
+QSplitter::handle {
+    background: transparent;
+}
+
+QSplitter::handle:horizontal {
+    width: 6px;
+}
+
+QWidget#sessionPanel {
+    background: transparent;
+}
+
+QLabel#sessionTitleLabel {
+    color: #a6a6bc;
+    font-size: 12px;
+    font-weight: 600;
+    padding-left: 4px;
+}
+
+QPushButton#newSessionBtn {
+    padding: 3px 10px;
+    font-size: 12px;
+}
+
+QPushButton#toggleSessionBtn {
+    padding: 4px 6px;
+}
+
+QListWidget#sessionList {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 14px;
+    padding: 6px;
+    outline: none;
+}
+
+QListWidget#sessionList::item {
+    padding: 8px 9px;
+    margin: 1px 0;
+    border-radius: 8px;
+}
+
+QListWidget#sessionList::item:hover {
+    background: rgba(122, 140, 255, 0.18);
+}
+
+QListWidget#sessionList::item:selected {
+    background: rgba(122, 140, 255, 0.32);
+    color: #f0f0f8;
+}
+
+/* -- Context menu (rename / export / delete session) -- */
+QMenu {
+    background: #232432;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 8px;
+    padding: 4px;
+    color: #e4e4ee;
+}
+
+QMenu::item {
+    padding: 6px 18px;
+    border-radius: 5px;
+}
+
+QMenu::item:selected {
+    background: rgba(122, 140, 255, 0.25);
+}
+
+QMenu::separator {
+    height: 1px;
+    background: rgba(255, 255, 255, 0.12);
+    margin: 4px 8px;
+}
+
+/* ============================================================
+   Settings page: card-style groups, segmented tabs and primary/secondary buttons
+   ============================================================ */
+QDialog#ConfigDialog {
+    background: qlineargradient(x1: 0, y1: 0, x2: 0, y2: 1,
+                                stop: 0 #26273b, stop: 1 #15161f);
+}
+
+QDialog#ConfigDialog QLabel {
+    color: #c6c6d6;
+}
+
+QDialog#ConfigDialog #basicHint {
+    color: #9a9ab0;
+    font-size: 12px;
+    padding: 0 2px;
+}
+
+/* Group cards: title sits inside the card at the top left */
+QDialog#ConfigDialog QGroupBox {
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 16px;
+    margin-top: 0px;
+    padding-top: 30px;
+    font-weight: 600;
+    color: #d6d6e4;
+}
+
+QDialog#ConfigDialog QGroupBox::title {
+    subcontrol-origin: padding;
+    subcontrol-position: top left;
+    left: 16px;
+    top: 9px;
+    padding: 0px;
+    color: #9db0ff;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+/* Uniform width for numeric inputs; keeps the form from stretching too wide */
+QDialog#ConfigDialog QSpinBox,
+QDialog#ConfigDialog QDoubleSpinBox {
+    max-width: 360px;
+    min-height: 26px;
+}
+
+/* Segmented tabs: selected tab is a translucent pill */
+QDialog#ConfigDialog QTabWidget::pane {
+    background: transparent;
+    border: none;
+    top: 0px;
+}
+
+QDialog#ConfigDialog QTabBar::tab {
+    background: transparent;
+    color: #a0a0b8;
+    padding: 8px 24px;
+    margin: 0px 3px 10px 3px;
+    border-radius: 10px;
+    font-weight: 500;
+}
+
+QDialog#ConfigDialog QTabBar::tab:selected {
+    background: rgba(255, 255, 255, 0.14);
+    color: #b9c6ff;
+    font-weight: 600;
+}
+
+QDialog#ConfigDialog QTabBar::tab:hover:!selected {
+    background: rgba(255, 255, 255, 0.08);
+}
+
+/* Theme / language pill buttons */
+QDialog#ConfigDialog #themeLightBtn,
+QDialog#ConfigDialog #themeDarkBtn,
+QDialog#ConfigDialog #themePinkBtn,
+QDialog#ConfigDialog #langZhBtn,
+QDialog#ConfigDialog #langEnBtn {
+    min-width: 64px;
+    padding: 6px 18px;
+}
+
+/* Bottom buttons: OK is primary, Cancel is secondary */
+QDialog#ConfigDialog #configOkBtn {
+    border: none;
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+                                stop: 0 #6f8cff, stop: 1 #a06bff);
+    color: white;
+    font-weight: 600;
+    min-width: 104px;
+    padding: 8px 22px;
+}
+
+QDialog#ConfigDialog #configOkBtn:hover {
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+                                stop: 0 #85a0ff, stop: 1 #b07fff);
+}
+
+QDialog#ConfigDialog #configOkBtn:pressed {
+    background: qlineargradient(x1: 0, y1: 0, x2: 1, y2: 1,
+                                stop: 0 #5a78f0, stop: 1 #8a5bf0);
+}
+
+QDialog#ConfigDialog #configCancelBtn {
+    min-width: 96px;
+    padding: 8px 20px;
+}
+
+/* Slightly wider scroll bar for easier dragging */
+QDialog#ConfigDialog QScrollBar:vertical {
+    width: 10px;
+}
