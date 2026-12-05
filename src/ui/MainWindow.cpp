@@ -1,5 +1,6 @@
 #include "ui/MainWindow.h"
 #include "common/I18n.h"
+#include "common/ModelFiles.h"
 #include "chat/Markdown.h"
 #include "ui/ModelManageDialog.h"
 #include "common/Theme.h"
@@ -390,8 +391,7 @@ void MainWindow::prefillModelPath() {
             if (!QFileInfo::exists(p)) {
                 continue;
             }
-            const QDir dir = QFileInfo(p).absoluteDir();
-            if (!dir.entryList({"mmproj*.gguf"}, QDir::Files).isEmpty()) {
+            if (!findMmprojForModel(p).isEmpty()) {
                 ui.modelPath->setText(p);
                 prefillMmprojForModel();
                 return;
@@ -411,7 +411,7 @@ void MainWindow::prefillModelPath() {
         QDirIterator it(modelsDir.absolutePath(), {"*.gguf"}, QDir::Files, QDirIterator::Subdirectories);
         while (it.hasNext()) {
             const QString p = it.next();
-            if (p.contains("mmproj")) {
+            if (QFileInfo(p).fileName().contains("mmproj", Qt::CaseInsensitive)) {
                 continue;
             }
             ui.modelPath->setText(p);
@@ -507,17 +507,18 @@ void MainWindow::onManageModels() {
     }
 }
 
-// If the model's directory contains mmproj*.gguf, auto-fill the projection model path.
+// If the model's directory contains a projector GGUF (its name contains "mmproj"), auto-fill
+// the projection model path. Names vary ("mmproj*.gguf", "<model>.mmproj-*.gguf", ...), so the
+// whole file name is searched rather than only the prefix.
 // A user-specified path is never overwritten; an auto-detected value is cleared when switching to a model without mmproj,
 // so a stale projection model cannot make the new model fail to load.
 void MainWindow::prefillMmprojForModel() {
     if (!m_config.chat.mmprojPath.empty() && !m_mmprojAutoDetected) {
         return; // Already user-specified
     }
-    const QDir dir = QFileInfo(ui.modelPath->text()).absoluteDir();
-    const QStringList mmprojs = dir.entryList({"mmproj*.gguf"}, QDir::Files);
-    if (!mmprojs.isEmpty()) {
-        m_config.chat.mmprojPath = dir.filePath(mmprojs.first()).toStdString();
+    const QString mmproj = findMmprojForModel(ui.modelPath->text());
+    if (!mmproj.isEmpty()) {
+        m_config.chat.mmprojPath = mmproj.toStdString();
         m_mmprojAutoDetected = true;
     } else if (m_mmprojAutoDetected) {
         m_config.chat.mmprojPath.clear();
@@ -658,7 +659,7 @@ void MainWindow::onClearChat() {
     // All old position offsets become invalid after clearing the document; reset the streaming anchor fields
     resetStreamingAnchors();
     ui.chatView->clear();
-    ui.chatView->append(welcomeHtml());
+    appendChatHtml(welcomeHtml());
     updateContextLabel(0, m_ctxCapacity); // Chat cleared; the next generation recomputes everything
     updateCompressButton();
     if (m_sessionPersisted) {
@@ -673,16 +674,9 @@ void MainWindow::onClearChat() {
 }
 
 void MainWindow::onAddImages() {
-    if (m_attachedImages.size() >= 4) {
-        QMessageBox::information(this, I18n::t("图片数量限制"), I18n::t("一次最多发送 4 张图片。"));
-        return;
-    }
     const QStringList paths = QFileDialog::getOpenFileNames(this, I18n::t("选择图片"), QDir::homePath(),
         I18n::t("图片 (*.png *.jpg *.jpeg *.bmp *.gif);;所有文件 (*)"));
     for (const QString & p : paths) {
-        if (m_attachedImages.size() >= 4) {
-            break;
-        }
         if (!m_attachedImages.contains(p)) {
             m_attachedImages.append(p);
         }
@@ -1155,6 +1149,7 @@ void MainWindow::refreshImageStrip() {
         ui.imageStrip->addWidget(btn);
     }
     ui.imageStrip->addStretch(1);
+    ui.imageScrollArea->setVisible(!m_attachedImages.isEmpty());
     updateSendButton(); // Image-only messages must also have a usable send button
 }
 
@@ -1175,7 +1170,7 @@ void MainWindow::onModelLoaded(const QString & info, bool hasVision) {
                                        ? QStringLiteral("请用 Markdown 回复：一个标题、一个列表和一段代码")
                                        : m_selfTestPrompt;
             for (const QString & img : m_selfTestImages) {
-                if (!img.isEmpty() && !m_attachedImages.contains(img) && m_attachedImages.size() < 4) {
+                if (!img.isEmpty() && !m_attachedImages.contains(img)) {
                     m_attachedImages.append(img); // Attach the image to the first round
                 }
             }
@@ -1265,7 +1260,7 @@ void MainWindow::onGenerationFinished(const QString & text, const ChatResult & r
                                  .arg(result.generated_tokens)
                                  .arg(result.tokens_per_sec, 0, 'f', 1)
                                  .arg(result.prompt_tokens);
-    ui.chatView->append(QStringLiteral(
+    appendChatHtml(QStringLiteral(
         "<div style=\"color:%1;font-size:11px;margin:4px 0 14px 0;\">%2</div>")
         .arg(Theme::css(Theme::palette().statText), statLine));
     setGenerating(false);
@@ -1276,7 +1271,7 @@ void MainWindow::onGenerationFinished(const QString & text, const ChatResult & r
     statusBar()->showMessage(stats);
     // Context trimming / truncation notice
     if (result.omitted_messages > 0) {
-        ui.chatView->append(QStringLiteral(
+        appendChatHtml(QStringLiteral(
             "<div style=\"color:%1;font-size:11px;margin:-6px 0 14px 0;\">%2</div>")
             .arg(Theme::css(Theme::palette().monitorWarn),
                  I18n::t("已省略较早的 %1 条消息以适配上下文（界面仍保留显示）")
@@ -1285,14 +1280,14 @@ void MainWindow::onGenerationFinished(const QString & text, const ChatResult & r
             I18n::t("上下文已满：本次发送省略了 %1 条较早消息").arg(result.omitted_messages), 8000);
     }
     if (result.context_limit_reached) {
-        ui.chatView->append(QStringLiteral(
+        appendChatHtml(QStringLiteral(
             "<div style=\"color:%1;font-size:11px;margin:-6px 0 14px 0;\">%2</div>")
             .arg(Theme::css(Theme::palette().monitorWarn),
                  I18n::t("已达上下文上限，回复被截断")));
     }
     if (result.missing_images > 0) {
         // When a historical image was moved/deleted, skip just that image instead of failing the whole turn
-        ui.chatView->append(QStringLiteral(
+        appendChatHtml(QStringLiteral(
             "<div style=\"color:%1;font-size:11px;margin:-6px 0 14px 0;\">%2</div>")
             .arg(Theme::css(Theme::palette().monitorWarn),
                  I18n::t("已忽略 %1 张无法读取的历史图片").arg(result.missing_images)));
@@ -1358,7 +1353,7 @@ void MainWindow::onGenerationFailed(const QString & err) {
     }
     m_assistantStartPos = -1;
     m_assistantTimestampMs = 0;
-    ui.chatView->append(QStringLiteral("<div style=\"color:%1;margin:6px 0;\">%2</div>")
+    appendChatHtml(QStringLiteral("<div style=\"color:%1;margin:6px 0;\">%2</div>")
                             .arg(Theme::css(Theme::palette().errorText),
                                  I18n::t("生成失败：%1").arg(err.toHtmlEscaped())));
     setGenerating(false);
@@ -1447,6 +1442,22 @@ void MainWindow::selfTestFinish(bool ok, const QString & reason) {
     });
 }
 
+// Append chat HTML in a fresh, explicitly left-aligned block.
+// QTextEdit::append() creates the new block from the widget's *current* cursor format: if the user
+// clicked a right-aligned image/bubble, the following assistant header would inherit right alignment.
+// Inserting the block ourselves keeps the chat layout independent of where the visible cursor sits.
+void MainWindow::appendChatHtml(const QString & html) {
+    QTextDocument * doc = ui.chatView->document();
+    QTextCursor cur(doc);
+    cur.movePosition(QTextCursor::End);
+    if (!doc->isEmpty()) {
+        QTextBlockFormat fmt;
+        fmt.setAlignment(Qt::AlignLeft);
+        cur.insertBlock(fmt, QTextCharFormat());
+    }
+    cur.insertHtml(html);
+}
+
 void MainWindow::appendUserMessage(const QString & text, const QStringList & imagePaths,
                                    qint64 timestampMs) {
     // User messages right-aligned: name + avatar on the right, bubble hugging the content width.
@@ -1494,7 +1505,7 @@ void MainWindow::appendUserMessage(const QString & text, const QStringList & ima
             .arg(Theme::css(t.userBubble), Theme::css(t.userBubbleText), esc);
     }
 
-    ui.chatView->append(QStringLiteral(
+    appendChatHtml(QStringLiteral(
         "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\">%1%2</table>")
         .arg(headerRow, bodyRows));
 }
@@ -1696,11 +1707,11 @@ void MainWindow::applyLanguage(const QString & code) {
 void MainWindow::rebuildChatView() {
     ui.chatView->clear();
     if (!m_contextSummary.isEmpty()) {
-        ui.chatView->append(summaryHtml(m_contextSummary)); // Keep the compressed history summary
+        appendChatHtml(summaryHtml(m_contextSummary)); // Keep the compressed history summary
     }
     if (m_history.isEmpty()) {
         if (m_contextSummary.isEmpty()) {
-            ui.chatView->append(welcomeHtml());
+            appendChatHtml(welcomeHtml());
         }
         return;
     }
@@ -1714,9 +1725,9 @@ void MainWindow::rebuildChatView() {
             }
             appendUserMessage(content.trimmed(), images, m.timestampMs);
         } else if (m.role == "assistant") {
-            ui.chatView->append(assistantHeaderHtml(false, m.timestampMs));
+            appendChatHtml(assistantHeaderHtml(false, m.timestampMs));
             if (!content.isEmpty()) {
-                ui.chatView->append(assistantBubbleHtml(Markdown::toHtml(content)));
+                appendChatHtml(assistantBubbleHtml(Markdown::toHtml(content)));
             }
         }
     }
@@ -1745,12 +1756,15 @@ void MainWindow::appendAssistantHeader() {
     cur.movePosition(QTextCursor::End);
     m_assistantHeaderStart = cur.position();
     m_assistantTimestampMs = QDateTime::currentMSecsSinceEpoch();
-    ui.chatView->append(assistantHeaderHtml(true, m_assistantTimestampMs)); // Includes the "generating" marker
+    appendChatHtml(assistantHeaderHtml(true, m_assistantTimestampMs)); // Includes the "generating" marker
     cur.movePosition(QTextCursor::End);
     m_assistantHeaderEnd = cur.position();
     // Insert a new empty paragraph: the reply body starts on the next line,
-    // and does not inherit the "Assistant" label's color/bold character formatting
-    cur.insertBlock(QTextBlockFormat(), QTextCharFormat());
+    // and does not inherit the "Assistant" label's color/bold character formatting.
+    // Explicit left alignment also keeps the body independent of the previous block.
+    QTextBlockFormat bodyFmt;
+    bodyFmt.setAlignment(Qt::AlignLeft);
+    cur.insertBlock(bodyFmt, QTextCharFormat());
     m_assistantStartPos = cur.position();
 }
 

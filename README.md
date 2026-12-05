@@ -7,7 +7,7 @@ to the **llama.cpp 0.9.0** C API. Metal accelerated, streaming and fully offline
 
 - Streaming Markdown chat: token-by-token output with theme-aware code blocks, tables, quotes and task lists
 - KV reuse for long chats; automatic omission of older messages when the context fills up, or one-click compression into a summary
-- Multimodal image Q&A after loading an mmproj projector (up to 4 images)
+- Multimodal image Q&A after loading an mmproj projector (multiple images per message)
 - Multi-session management: new / switch / rename / delete, auto-saved and restored on launch; export to Markdown or JSON
 - Hugging Face model manager: search and download GGUF files (automatic fallback to a mirror)
 - Three themes (light / dark / pink) and live Chinese / English switching
@@ -47,7 +47,7 @@ open build/qllama.app
 
 1. Pick a GGUF model and click "Load Model", or download one from Hugging Face via "Manage Models";
 2. Adjust sampling, context, theme, language and projector settings in "Settings" (some changes require a model reload);
-3. `Enter` sends, `Shift+Enter` inserts a newline; stop generation at any time; add up to 4 images;
+3. `Enter` sends, `Shift+Enter` inserts a newline; stop generation at any time; attach multiple images;
 4. Use the session list on the left to create / switch / rename / export (Markdown or JSON) / delete conversations. Chats are saved automatically and restored on restart.
 
 ## Packaging
@@ -66,5 +66,3 @@ first launch, allow it under System Settings → Privacy & Security.
 ## Known Limitations
 
 - macOS only (Metal dependency);
-- Markdown is a lightweight subset: no image syntax or syntax highlighting;
-- On 8 GB machines, keep the context of gemma-3-4b (Q4_K_M) at 16384 or below.

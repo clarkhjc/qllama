@@ -82,6 +82,7 @@ private:
     void updateSendButton();      // Refresh the send button uniformly from model/generation/compression/input/image state
     void appendUserMessage(const QString & text, const QStringList & imagePaths,
                            qint64 timestampMs = 0);
+    void appendChatHtml(const QString & html); // Append chat HTML in a fresh left-aligned block
     void appendAssistantHeader();
     void finishAssistantHeader(); // Remove the "generating" marker and fix the body start position
     void refreshImageStrip();
