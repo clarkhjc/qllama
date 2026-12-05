@@ -5,3 +5,5 @@ CMakeLists.txt.user
 *.user
 *.autosave
 dist/
+.vscode/c_cpp_properties.json
+.cache/
