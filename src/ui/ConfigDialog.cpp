@@ -9,6 +9,7 @@
 #include <QDoubleSpinBox>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QIcon>
 #include <QLineEdit>
 #include <QPushButton>
@@ -16,6 +17,7 @@
 #include <QSpinBox>
 #include <QStyle>
 #include <QTabBar>
+#include <QTimer>
 #include <QUrl>
 
 ConfigDialog::ConfigDialog(const AppConfig & config, QWidget * parent) : QDialog(parent) {
@@ -38,6 +40,21 @@ ConfigDialog::ConfigDialog(const AppConfig & config, QWidget * parent) : QDialog
     // One-click clear buttons for text fields
     ui.mmprojEdit->setClearButtonEnabled(true);
     ui.systemPromptEdit->setClearButtonEnabled(true);
+
+    // Center form labels vertically against their fields. QFormLayout gives labels only
+    // their sizeHint height, so taller spin boxes look top-aligned even with AlignVCenter.
+    // Giving each label the field's height makes the label text center in the same row.
+    for (QFormLayout * form : {ui.basicFormLayout, ui.samplingLayout, ui.perfLayout}) {
+        form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        for (int row = 0; row < form->rowCount(); ++row) {
+            QLayoutItem * labelItem = form->itemAt(row, QFormLayout::LabelRole);
+            QLayoutItem * fieldItem = form->itemAt(row, QFormLayout::FieldRole);
+            if (!labelItem || !fieldItem || !labelItem->widget() || !fieldItem->widget()) {
+                continue;
+            }
+            labelItem->widget()->setMinimumHeight(fieldItem->widget()->sizeHint().height());
+        }
+    }
 
     // Constrain numeric input width: QFormLayout stretches fields, and overly wide spin boxes are hard to read
     const QList<QAbstractSpinBox *> spinBoxes = {
@@ -115,6 +132,19 @@ ConfigDialog::ConfigDialog(const AppConfig & config, QWidget * parent) : QDialog
     // Static widget texts (.ui Chinese -> current language) + dynamic texts
     I18n::retranslateTree(this);
     refreshTexts();
+
+    // Debug: QLLAMA_DUMP_GEOMETRY=1 prints label/field geometry to verify vertical alignment
+    if (qEnvironmentVariableIsSet("QLLAMA_DUMP_GEOMETRY")) {
+        QTimer::singleShot(250, this, [this] {
+            auto center = [](const QWidget * w) {
+                return w->mapTo(w->window(), w->rect().center());
+            };
+            qInfo().noquote() << "ALIGN tempLabel:" << ui.tempLabel->geometry() << center(ui.tempLabel)
+                              << "tempSpin:" << ui.tempSpin->geometry() << center(ui.tempSpin);
+            qInfo().noquote() << "ALIGN topKLabel:" << ui.topKLabel->geometry() << center(ui.topKLabel)
+                              << "topKSpin:" << ui.topKSpin->geometry() << center(ui.topKSpin);
+        });
+    }
 
     // —— Open log: reveal the log file in Finder ——
     connect(ui.openLogBtn, &QPushButton::clicked, this, [] {
