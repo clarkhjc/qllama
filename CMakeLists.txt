@@ -70,6 +70,8 @@ add_executable(qllama MACOSX_BUNDLE
     src/chat/ChatWorker.h
     src/common/I18n.cpp
     src/common/I18n.h
+    src/common/ModelFiles.cpp
+    src/common/ModelFiles.h
     src/chat/LlamaChat.h
     src/common/Logging.cpp
     src/common/Logging.h
@@ -118,6 +120,7 @@ add_executable(qllama_tests
     tests/core_tests.cpp
     src/chat/Markdown.cpp
     src/common/I18n.cpp
+    src/common/ModelFiles.cpp
     src/common/Theme.cpp
     src/session/SessionStore.cpp)
 target_include_directories(qllama_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

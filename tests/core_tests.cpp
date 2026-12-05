@@ -1,5 +1,6 @@
 #include "chat/Markdown.h"
 #include "common/I18n.h"
+#include "common/ModelFiles.h"
 #include "session/SessionStore.h"
 
 #include <QCoreApplication>
@@ -205,6 +206,70 @@ void testI18nUniqueTranslations() {
     I18n::setLanguage(QStringLiteral("zh"));
 }
 
+void testMmprojAutoDetection() {
+    QTemporaryDir tmp;
+    check(tmp.isValid(), "temporary directory must be created for mmproj detection test");
+    if (!tmp.isValid()) {
+        return;
+    }
+
+    auto makeFile = [](const QString & dirPath, const QString & name) {
+        QDir().mkpath(dirPath);
+        QFile file(QDir(dirPath).filePath(name));
+        check(file.open(QIODevice::WriteOnly), "mmproj fixture file must be created");
+        file.close();
+        return file.fileName();
+    };
+
+    {
+        // Regression: Hugging Face repos often put "mmproj" in the middle of the file name,
+        // e.g. Huihui-Qwen3.5-2B-abliterated.mmproj-Q8_0.gguf; the old "mmproj*.gguf" filter missed it.
+        const QString dir = tmp.filePath(QStringLiteral("middle"));
+        const QString model = makeFile(dir, QStringLiteral("Huihui-Qwen3.5-2B-abliterated.Q8_0.gguf"));
+        const QString mmproj = makeFile(dir, QStringLiteral("Huihui-Qwen3.5-2B-abliterated.mmproj-Q8_0.gguf"));
+        check(findMmprojForModel(model) == mmproj,
+              "projector with mmproj in the middle of its name must be detected");
+    }
+    {
+        const QString dir = tmp.filePath(QStringLiteral("prefix"));
+        const QString model = makeFile(dir, QStringLiteral("model-Q4_K_M.gguf"));
+        const QString mmproj = makeFile(dir, QStringLiteral("mmproj-model-f16.gguf"));
+        check(findMmprojForModel(model) == mmproj,
+              "mmproj-prefixed projector must still be detected");
+    }
+    {
+        const QString dir = tmp.filePath(QStringLiteral("case"));
+        const QString model = makeFile(dir, QStringLiteral("Model.Q8_0.gguf"));
+        const QString mmproj = makeFile(dir, QStringLiteral("Model.MMPROJ-f16.gguf"));
+        check(findMmprojForModel(model) == mmproj,
+              "projector detection must be case-insensitive");
+    }
+    {
+        // Several projectors in one directory: prefer the one whose name matches the model best.
+        const QString dir = tmp.filePath(QStringLiteral("multi"));
+        const QString model = makeFile(dir, QStringLiteral("Qwen3-VL-8B-Instruct.Q8_0.gguf"));
+        makeFile(dir, QStringLiteral("Qwen3-VL-2B-Instruct.mmproj-f16.gguf"));
+        const QString expected = makeFile(dir, QStringLiteral("Qwen3-VL-8B-Instruct.mmproj-f16.gguf"));
+        check(findMmprojForModel(model) == expected,
+              "the projector sharing the longest name prefix with the model must win");
+    }
+    {
+        const QString dir = tmp.filePath(QStringLiteral("none"));
+        const QString model = makeFile(dir, QStringLiteral("text-only.Q8_0.gguf"));
+        makeFile(dir, QStringLiteral("other.Q8_0.gguf"));
+        check(findMmprojForModel(model).isEmpty(),
+              "a directory without a projector must yield an empty path");
+    }
+    {
+        // The selected file itself contains "mmproj" (user picked a projector as the main model):
+        // it must not be returned as its own projector.
+        const QString dir = tmp.filePath(QStringLiteral("self"));
+        const QString model = makeFile(dir, QStringLiteral("model.mmproj.gguf"));
+        check(findMmprojForModel(model).isEmpty(),
+              "the selected model itself must not be treated as its projector");
+    }
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -218,6 +283,7 @@ int main(int argc, char ** argv) {
     testSessionRemove();
     testSessionRejectsUnsafeIds();
     testI18nUniqueTranslations();
+    testMmprojAutoDetection();
 
     if (g_failures == 0) {
         std::puts("qllama core tests: PASS");
