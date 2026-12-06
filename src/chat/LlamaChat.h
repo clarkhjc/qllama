@@ -100,6 +100,70 @@ private:
                       bool skipEmpty = true,
                       bool withGenPrompt = true) const;
 
+    // A rendered prompt plus the information needed to decode it incrementally
+    struct PromptPlan {
+        std::string prompt;                  // Full prompt rendered from the (possibly trimmed) history
+        std::string suffix;                  // Part of the prompt that is not yet in the KV cache
+        std::vector<std::string> mediaPaths; // Images in history order (multimodal prompts only)
+        size_t mediaCount = 0;               // Number of <__media__> markers in the prompt
+        bool reuse = false;                  // Whether the existing KV prefix can be reused
+    };
+
+    // Drop image markers of files that no longer exist from historical messages
+    // (missing images in the newly sent message still fail the turn)
+    bool prepareHistory(const std::vector<ChatMessage> & history,
+                        std::vector<ChatMessage> & effective,
+                        ChatResult & result,
+                        std::string & err) const;
+
+    // Rough prompt size including a conservative reserve for image embeddings
+    int32_t estimatePromptTokens(const std::string & text) const;
+
+    // Render the prompt and trim the oldest turns until it fits the context budget
+    bool renderWithContextBudget(std::vector<ChatMessage> & effective,
+                                 const ChatOptions & opts,
+                                 std::string & prompt,
+                                 int32_t & omittedMessages,
+                                 std::string & err) const;
+
+    // Decide between KV reuse and a full recompute, and collect images for multimodal prompts
+    bool planPrompt(const std::vector<ChatMessage> & effective,
+                    const std::string & prompt,
+                    PromptPlan & plan,
+                    std::string & err) const;
+
+    // Decode the prompt through the multimodal path (text chunks + image embeddings)
+    bool decodeMultimodalPrompt(const PromptPlan & plan,
+                                int32_t & decodedTokens,
+                                std::string & err);
+
+    // Decode the prompt through the text-only path (tokenize + prefix reuse + batched decode)
+    bool decodeTextPrompt(const PromptPlan & plan,
+                          llama_batch & batch,
+                          int32_t & decodedTokens,
+                          std::string & err);
+
+    // Sample and decode tokens until EOG, n_predict, the context limit, or a user stop
+    bool generateReply(const ChatOptions & opts,
+                       const std::function<void(const std::string &)> & onPiece,
+                       const std::atomic_bool & stopFlag,
+                       const std::function<void(size_t, size_t)> & onContext,
+                       llama_batch & batch,
+                       ChatResult & result,
+                       std::string & replyRaw,
+                       int32_t & generatedTokens,
+                       bool & limitReached,
+                       std::string & err);
+
+    // Rebuild m_decodedText so the next turn's rendering shares its prefix
+    void alignStateText(const std::vector<ChatMessage> & effective,
+                        const ChatOptions & opts,
+                        const std::string & prompt,
+                        const std::string & replyRaw);
+
+    // Clear the KV cache and all state tracking the decoded prefix
+    void resetKv();
+
     llama_model *              m_model = nullptr;
     llama_context *            m_ctx   = nullptr;
     common_chat_templates_ptr  m_tmpls;

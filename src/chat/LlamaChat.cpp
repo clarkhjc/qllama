@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <mutex>
 
 static std::string decodeError(int32_t code) {
@@ -47,6 +48,14 @@ bool continueLoad(float, void * userData) {
 bool fileExists(const std::string & path) {
     std::ifstream f(path, std::ios::binary);
     return f.good() && f.peek() != std::char_traits<char>::eof();
+}
+
+size_t countOccurrences(const std::string & text, const std::string & needle) {
+    size_t count = 0;
+    for (size_t pos = 0; (pos = text.find(needle, pos)) != std::string::npos; pos += needle.size()) {
+        count++;
+    }
+    return count;
 }
 
 } // namespace
@@ -279,14 +288,78 @@ bool LlamaChat::chat(const std::vector<ChatMessage> & history,
     // (the generation loop has its own per-token check)
     AbortCallbackGuard abortGuard(m_ctx, stopFlag);
 
-    // Images are only supported in the last message (the message newly sent in this turn)
-    const bool lastMsgHasImages = !history.empty() && !history.back().imagePaths.empty();
+    // 1. Validate images and render the prompt; when the context is exceeded, trim the oldest
+    //    messages by turn (automatic sliding window). Always keep the system prompt and the last
+    //    message; after trimming, the KV prefix no longer matches, so a full recompute runs automatically.
+    std::vector<ChatMessage> effective;
+    if (!prepareHistory(history, effective, result, err)) {
+        return false;
+    }
 
-    const llama_vocab * vocab = llama_model_get_vocab(m_model);
+    std::string prompt;
+    int32_t omitted = 0;
+    if (!renderWithContextBudget(effective, opts, prompt, omitted, err)) {
+        return false;
+    }
+    result.omitted_messages = omitted;
+    if (omitted > 0) {
+        fprintf(stderr, "[context trim] omitted %d older messages to fit the context\n", omitted);
+    }
 
-    // 1. Render the chat template; when the context is exceeded, trim the oldest messages by turn (automatic sliding window).
-    //    Always keep the system prompt and the last message; after trimming, the KV prefix no longer matches, so a full recompute runs automatically.
-    std::vector<ChatMessage> effective = history;
+    // 2. Decide whether the KV prefix can be reused and collect images in history order
+    PromptPlan plan;
+    if (!planPrompt(effective, prompt, plan, err)) {
+        return false;
+    }
+
+    // 3. Decode the prompt: multimodal (text + image embeddings) or text-only
+    llama_batch batch = llama_batch_init(m_nBatch, 0, 1);
+    int32_t nDecoded = 0;
+    const bool decoded = plan.mediaCount > 0
+        ? decodeMultimodalPrompt(plan, nDecoded, err)
+        : decodeTextPrompt(plan, batch, nDecoded, err);
+    if (!decoded) {
+        llama_batch_free(batch);
+        return false;
+    }
+
+    result.prompt_tokens = nDecoded;
+    if (onContext) {
+        onContext(m_kvSize, m_nCtx); // Context usage after prompt decoding completes
+    }
+
+    // 4. Sample and decode the reply token by token
+    const auto t0 = std::chrono::steady_clock::now();
+    int32_t nGen = 0;
+    std::string replyRaw;
+    bool limitReached = false;
+    const bool generated = generateReply(opts, onPiece, stopFlag, onContext, batch,
+                                         result, replyRaw, nGen, limitReached, err);
+    llama_batch_free(batch);
+    if (!generated) {
+        return false;
+    }
+
+    // 5. Align the cached text with the next turn's full rendering, then fill in the statistics
+    alignStateText(effective, opts, prompt, replyRaw);
+
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    result.generated_tokens = nGen;
+    result.tokens_per_sec   = secs > 0.0 ? (double) nGen / secs : 0.0;
+    result.context_tokens   = (int32_t) m_kvSize;
+    result.context_capacity = (int32_t) m_nCtx;
+    result.context_limit_reached = limitReached;
+    if (onContext) {
+        onContext(m_kvSize, m_nCtx);
+    }
+    return true;
+}
+
+bool LlamaChat::prepareHistory(const std::vector<ChatMessage> & history,
+                               std::vector<ChatMessage> & effective,
+                               ChatResult & result,
+                               std::string & err) const {
+    effective = history;
     const std::string mediaMarker = mtmd_default_marker();
 
     // Historical image paths may become invalid if the user moves/deletes files. In the old implementation, a single historical image
@@ -322,92 +395,102 @@ bool LlamaChat::chat(const std::vector<ChatMessage> & history,
         }
         m.imagePaths = std::move(kept);
     }
+    return true;
+}
 
-    std::string prompt;
-    int32_t omitted = 0;
-    auto countPromptTokens = [&](const std::string & p) -> int32_t {
-        std::vector<llama_token> tmp(p.size() + 16);
-        int32_t n = llama_tokenize(vocab, p.c_str(), (int32_t) p.size(), tmp.data(),
-                                   (int32_t) tmp.size(), false, true);
-        if (n < 0) {
-            tmp.resize((size_t) -n);
-            n = llama_tokenize(vocab, p.c_str(), (int32_t) p.size(), tmp.data(),
-                               (int32_t) tmp.size(), false, true);
-        }
-        if (n < 0) {
-            return INT32_MAX / 2;
-        }
-        int32_t total = n + (llama_vocab_get_add_bos(vocab) ? 1 : 0);
-        // The image token count depends on the projection model; reserve a conservative value to avoid decode failure from underestimation
-        const std::string marker = mtmd_default_marker();
-        size_t markers = 0;
-        for (size_t pos = 0; (pos = p.find(marker, pos)) != std::string::npos; pos += marker.size()) {
-            markers++;
-        }
-        total += (int32_t) markers * 1280;
-        return total;
-    };
+int32_t LlamaChat::estimatePromptTokens(const std::string & text) const {
+    const llama_vocab * vocab = llama_model_get_vocab(m_model);
+    std::vector<llama_token> tokens(text.size() + 16);
+    int32_t n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), tokens.data(),
+                               (int32_t) tokens.size(), false, true);
+    if (n < 0) {
+        tokens.resize((size_t) -n);
+        n = llama_tokenize(vocab, text.c_str(), (int32_t) text.size(), tokens.data(),
+                           (int32_t) tokens.size(), false, true);
+    }
+    if (n < 0) {
+        return INT32_MAX / 2;
+    }
+    int32_t total = n + (llama_vocab_get_add_bos(vocab) ? 1 : 0);
+    // The image token count depends on the projection model; reserve a conservative value to avoid decode failure from underestimation
+    total += (int32_t) countOccurrences(text, mtmd_default_marker()) * 1280;
+    return total;
+}
+
+bool LlamaChat::renderWithContextBudget(std::vector<ChatMessage> & effective,
+                                        const ChatOptions & opts,
+                                        std::string & prompt,
+                                        int32_t & omittedMessages,
+                                        std::string & err) const {
+    omittedMessages = 0;
     if (!renderPrompt(effective, opts, prompt, err)) {
         return false;
     }
-    if (m_nCtx > 0) {
-        const int32_t cap = (int32_t) m_nCtx;
-        const int32_t reserve = std::min<int32_t>(
-            opts.n_predict > 0 ? opts.n_predict : 512,
-            std::max<int32_t>(512, cap / 8));
-        const int32_t budget = cap - reserve;
-        int32_t estimate = countPromptTokens(prompt);
-        if (estimate > budget && opts.auto_trim) {
-            while (estimate > budget) {
-                const size_t start = (!effective.empty() && effective.front().role == "system") ? 1 : 0;
-                if (effective.size() <= start + 1) {
-                    break; // Only the system prompt + the last message remain
-                }
-                // Trim by complete turns: the user message and the assistant reply that follows
-                size_t removeCount = 1;
-                if (start + 1 < effective.size() - 1 && effective[start + 1].role == "assistant") {
-                    removeCount = 2;
-                }
-                if (start + removeCount >= effective.size()) {
-                    break;
-                }
-                effective.erase(effective.begin() + (long) start,
-                                effective.begin() + (long) (start + removeCount));
-                omitted += (int32_t) removeCount;
-                if (!renderPrompt(effective, opts, prompt, err)) {
-                    return false;
-                }
-                estimate = countPromptTokens(prompt);
-            }
-        }
-        if (!opts.auto_trim && estimate > budget) {
-            err = "上下文已满：提示词约 " + std::to_string(estimate) + " token，可用约 "
-                  + std::to_string(budget) + " token。请清空对话、调大「上下文」，"
-                  "或在配置中开启「上下文满时自动省略较早消息」。";
-            return false;
-        }
-        if (estimate > cap - 16) {
-            err = "上下文不足：提示词约 " + std::to_string(estimate) + " token，容量 "
-                  + std::to_string(cap) + " token。请清空对话或调大「上下文」。";
-            return false;
-        }
-    }
-    result.omitted_messages = omitted;
-    if (omitted > 0) {
-        fprintf(stderr, "[context trim] omitted %d older messages to fit the context\n", omitted);
+    if (m_nCtx == 0) {
+        return true;
     }
 
-    // 2. Incremental reuse for long conversations:
-    //    The text prefix is used to quickly determine newly added messages; the text-only path then performs an exact prefix comparison using actual token IDs.
-    //    A text mismatch (e.g., edited system prompt, cleared conversation) triggers a full recompute; on tokenization divergence, keep only the
-    //    common prefix, avoiding discarding all reusable KV just because the model chose a non-canonical tokenization.
-    bool reuse = !m_kvHasMedia
+    const int32_t cap = (int32_t) m_nCtx;
+    const int32_t reserve = std::min<int32_t>(
+        opts.n_predict > 0 ? opts.n_predict : 512,
+        std::max<int32_t>(512, cap / 8));
+    const int32_t budget = cap - reserve;
+    int32_t estimate = estimatePromptTokens(prompt);
+    if (estimate > budget && opts.auto_trim) {
+        while (estimate > budget) {
+            const size_t start = (!effective.empty() && effective.front().role == "system") ? 1 : 0;
+            if (effective.size() <= start + 1) {
+                break; // Only the system prompt + the last message remain
+            }
+            // Trim by complete turns: the user message and the assistant reply that follows
+            size_t removeCount = 1;
+            if (start + 1 < effective.size() - 1 && effective[start + 1].role == "assistant") {
+                removeCount = 2;
+            }
+            if (start + removeCount >= effective.size()) {
+                break;
+            }
+            effective.erase(effective.begin() + (long) start,
+                            effective.begin() + (long) (start + removeCount));
+            omittedMessages += (int32_t) removeCount;
+            if (!renderPrompt(effective, opts, prompt, err)) {
+                return false;
+            }
+            estimate = estimatePromptTokens(prompt);
+        }
+    }
+    if (!opts.auto_trim && estimate > budget) {
+        err = "上下文已满：提示词约 " + std::to_string(estimate) + " token，可用约 "
+              + std::to_string(budget) + " token。请清空对话、调大「上下文」，"
+              "或在配置中开启「上下文满时自动省略较早消息」。";
+        return false;
+    }
+    if (estimate > cap - 16) {
+        err = "上下文不足：提示词约 " + std::to_string(estimate) + " token，容量 "
+              + std::to_string(cap) + " token。请清空对话或调大「上下文」。";
+        return false;
+    }
+    return true;
+}
+
+bool LlamaChat::planPrompt(const std::vector<ChatMessage> & effective,
+                           const std::string & prompt,
+                           PromptPlan & plan,
+                           std::string & err) const {
+    plan.prompt = prompt;
+
+    // Incremental reuse for long conversations:
+    // the text prefix is used to quickly determine newly added messages; the text-only path then performs an exact prefix
+    // comparison using actual token IDs. A text mismatch (e.g., edited system prompt, cleared conversation) triggers a full
+    // recompute; on tokenization divergence, keep only the common prefix, avoiding discarding all reusable KV just because the
+    // model chose a non-canonical tokenization.
+    plan.reuse = !m_kvHasMedia
                  && !m_decodedText.empty()
                  && prompt.size() >= m_decodedText.size()
                  && prompt.compare(0, m_decodedText.size(), m_decodedText) == 0;
-    std::string suffix = reuse ? prompt.substr(m_decodedText.size()) : prompt;
+    plan.suffix = plan.reuse ? prompt.substr(m_decodedText.size()) : prompt;
 
-    if (getenv("QLLAMA_DEBUG_PROMPT") && !m_kvHasMedia && !reuse && !m_decodedText.empty()) {
+    if (getenv("QLLAMA_DEBUG_PROMPT") && !m_kvHasMedia && !plan.reuse && !m_decodedText.empty()) {
         size_t i = 0;
         const size_t n = std::min(m_decodedText.size(), prompt.size());
         while (i < n && m_decodedText[i] == prompt[i]) {
@@ -420,272 +503,239 @@ bool LlamaChat::chat(const std::vector<ChatMessage> & history,
                 prompt.substr(from, 48).c_str());
     }
 
-    // 3. Multimodal detection: a prompt containing images cannot fully describe image embeddings with text token IDs,
-    //    so always recompute in full and collect all images in history order.
+    // Multimodal detection: a prompt containing images cannot fully describe image embeddings with text token IDs,
+    // so always recompute in full and collect all images in history order.
     const std::string marker = mtmd_default_marker();
-    auto countMarkers = [&marker](const std::string & text) {
-        size_t count = 0;
-        for (size_t p = 0; (p = text.find(marker, p)) != std::string::npos; p += marker.size()) {
-            count++;
-        }
-        return count;
-    };
-    size_t nMarkers = countMarkers(suffix);
-    const bool hasMedia = nMarkers > 0;
-    if (hasMedia && !m_mtmd) {
+    plan.mediaCount = countOccurrences(plan.suffix, marker);
+    if (plan.mediaCount == 0) {
+        return true;
+    }
+    if (!m_mtmd) {
         err = "对话包含图片，但当前模型未加载 mmproj（多模态投影），无法处理";
         return false;
     }
+
     // mtmd image embeddings cannot be equivalently represented by a text token sequence. To keep the KV prefix strictly consistent,
     // prompts containing images are always recomputed in full, and later messages containing historical images follow the same conservative strategy.
-    if (hasMedia) {
-        reuse = false;
-        suffix = prompt;
-        nMarkers = countMarkers(prompt);
+    plan.reuse = false;
+    plan.suffix = prompt;
+    plan.mediaCount = countOccurrences(prompt, marker);
+    for (const auto & m : effective) {
+        plan.mediaPaths.insert(plan.mediaPaths.end(), m.imagePaths.begin(), m.imagePaths.end());
     }
-    std::vector<std::string> mediaPaths;
-    if (hasMedia) {
-        if (reuse) {
-            mediaPaths = history.back().imagePaths;
-        } else {
-            for (const auto & m : effective) {
-                mediaPaths.insert(mediaPaths.end(), m.imagePaths.begin(), m.imagePaths.end());
-            }
-        }
-        if (mediaPaths.size() != nMarkers) {
-            err = "图片数量与消息中的媒体标记数量不匹配";
+    if (plan.mediaPaths.size() != plan.mediaCount) {
+        err = "图片数量与消息中的媒体标记数量不匹配";
+        return false;
+    }
+    return true;
+}
+
+bool LlamaChat::decodeMultimodalPrompt(const PromptPlan & plan,
+                                       int32_t & decodedTokens,
+                                       std::string & err) {
+    const std::string marker = mtmd_default_marker();
+
+    // Load image bitmaps (must stay alive during tokenize + encode)
+    std::vector<mtmd::bitmap_ptr> bitmaps;
+    bitmaps.reserve(plan.mediaPaths.size());
+    for (const auto & path : plan.mediaPaths) {
+        const mtmd_helper_bitmap_wrapper wrapper =
+            mtmd_helper_bitmap_init_from_file(m_mtmd.get(), path.c_str(), false, mtmd_helper_init_opt_default());
+        if (!wrapper.bitmap) {
+            err = "图片加载失败：" + path;
             return false;
+        }
+        bitmaps.emplace_back(wrapper.bitmap);
+    }
+
+    // Split text into segments by marker and interleave them with bitmaps into parts
+    std::vector<std::string> segments;
+    segments.reserve(plan.mediaCount + 1);
+    {
+        size_t start = 0;
+        size_t pos = 0;
+        while ((pos = plan.suffix.find(marker, start)) != std::string::npos) {
+            segments.push_back(plan.suffix.substr(start, pos - start));
+            start = pos + marker.size();
+        }
+        segments.push_back(plan.suffix.substr(start));
+    }
+
+    std::vector<mtmd_input_text> texts(segments.size());
+    std::vector<mtmd_input_part> parts;
+    parts.reserve(segments.size() + bitmaps.size());
+    for (size_t i = 0; i < segments.size(); i++) {
+        texts[i] = {segments[i].data(), segments[i].size(), /* add_special */ false, /* parse_special */ true};
+        parts.push_back({&texts[i], nullptr});
+        if (i < bitmaps.size()) {
+            parts.push_back({nullptr, bitmaps[i].get()});
         }
     }
-    (void) lastMsgHasImages;
+    std::vector<const mtmd_input_part *> partsPtr;
+    partsPtr.reserve(parts.size());
+    for (const auto & p : parts) {
+        partsPtr.push_back(&p);
+    }
 
-    llama_batch batch = llama_batch_init(m_nBatch, 0, 1);
-    int32_t nDecoded = 0; // Number of tokens actually newly decoded in this turn
+    mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
+    if (!chunks) {
+        err = "多模态分词初始化失败";
+        return false;
+    }
+    // Same as the text-only path: prepend BOS when the KV is empty (full recompute)
+    const int32_t resTok = mtmd_tokenize_from_parts(m_mtmd.get(), chunks.get(),
+                                                    partsPtr.data(), partsPtr.size(), !plan.reuse);
+    if (resTok != 0) {
+        err = "多模态分词失败（错误码 " + std::to_string(resTok) + "）";
+        return false;
+    }
 
-    if (hasMedia) {
-        // -- Multimodal path: mtmd_tokenize_from_parts tokenization + mtmd_helper_eval_chunks decoding --
+    if (!plan.reuse) {
+        resetKv();
+    }
 
-        // Load image bitmaps (must stay alive during tokenize + encode)
-        std::vector<mtmd_bitmap *> bitmaps;
-        bitmaps.reserve(mediaPaths.size());
-        for (const auto & path : mediaPaths) {
-            const mtmd_helper_bitmap_wrapper wrapper =
-                mtmd_helper_bitmap_init_from_file(m_mtmd.get(), path.c_str(), false, mtmd_helper_init_opt_default());
-            if (!wrapper.bitmap) {
-                for (auto * b : bitmaps) {
-                    mtmd_bitmap_free(b);
-                }
-                llama_batch_free(batch);
-                err = "图片加载失败：" + path;
-                return false;
-            }
-            bitmaps.push_back(wrapper.bitmap);
-        }
+    // Decode all chunks (text decoding + image encoding/embedding in one step)
+    llama_pos newPos = (llama_pos) m_kvSize;
+    const int32_t resEval = mtmd_helper_eval_chunks(m_mtmd.get(), m_ctx, chunks.get(),
+                                                    newPos, 0, (int32_t) m_nBatch,
+                                                    /* logits_last */ true, &newPos);
+    if (resEval != 0) {
+        resetKv(); // KV state is unreliable after a failure; reset it
+        err = "多模态解码失败（错误码 " + std::to_string(resEval) + "）";
+        return false;
+    }
+    decodedTokens = (int32_t) (newPos - (llama_pos) m_kvSize);
+    m_kvSize = (size_t) newPos;
+    m_kvHasMedia = true; // The multimodal path always contains image embeddings
+    m_decodedText = plan.prompt;
+    m_decodedTokens.clear();
+    return true;
+}
 
-        // Split text into segments by marker and interleave them with bitmaps into parts
-        std::vector<std::string> segments;
-        segments.reserve(nMarkers + 1);
-        {
-            size_t start = 0;
-            size_t pos = 0;
-            while ((pos = suffix.find(marker, start)) != std::string::npos) {
-                segments.push_back(suffix.substr(start, pos - start));
-                start = pos + marker.size();
-            }
-            segments.push_back(suffix.substr(start));
-        }
+bool LlamaChat::decodeTextPrompt(const PromptPlan & plan,
+                                 llama_batch & batch,
+                                 int32_t & decodedTokens,
+                                 std::string & err) {
+    const llama_vocab * vocab = llama_model_get_vocab(m_model);
 
-        std::vector<mtmd_input_text> texts(segments.size());
-        std::vector<mtmd_input_part> parts;
-        parts.reserve(segments.size() + bitmaps.size());
-        for (size_t i = 0; i < segments.size(); i++) {
-            texts[i] = {segments[i].data(), segments[i].size(), /* add_special */ false, /* parse_special */ true};
-            parts.push_back({&texts[i], nullptr});
-            if (i < bitmaps.size()) {
-                parts.push_back({nullptr, bitmaps[i]});
-            }
-        }
-        std::vector<const mtmd_input_part *> partsPtr;
-        partsPtr.reserve(parts.size());
-        for (const auto & p : parts) {
-            partsPtr.push_back(&p);
-        }
-
-        mtmd_input_chunks * chunks = mtmd_input_chunks_init();
-        // Same as the text-only path: prepend BOS when the KV is empty (full recompute)
-        const int32_t resTok = mtmd_tokenize_from_parts(m_mtmd.get(), chunks,
-                                                        partsPtr.data(), partsPtr.size(), !reuse);
-        if (resTok != 0) {
-            mtmd_input_chunks_free(chunks);
-            for (auto * b : bitmaps) {
-                mtmd_bitmap_free(b);
-            }
-            llama_batch_free(batch);
-            err = "多模态分词失败（错误码 " + std::to_string(resTok) + "）";
-            return false;
-        }
-
-        if (!reuse) {
-            llama_memory_clear(llama_get_memory(m_ctx), true);
-            m_kvSize = 0;
-            m_kvHasMedia = false;
-            m_decodedText.clear();
-            m_decodedTokens.clear();
-        }
-
-        // Decode all chunks (text decoding + image encoding/embedding in one step)
-        llama_pos newPos = (llama_pos) m_kvSize;
-        const int32_t resEval = mtmd_helper_eval_chunks(m_mtmd.get(), m_ctx, chunks,
-                                                        newPos, 0, (int32_t) m_nBatch,
-                                                        /* logits_last */ true, &newPos);
-        if (resEval != 0) {
-            mtmd_input_chunks_free(chunks);
-            for (auto * b : bitmaps) {
-                mtmd_bitmap_free(b);
-            }
-            llama_batch_free(batch);
-            m_kvSize = 0;
-            m_kvHasMedia = false;
-            m_decodedText.clear();
-            m_decodedTokens.clear();
-            llama_memory_clear(llama_get_memory(m_ctx), true); // KV state is unreliable after a failure; reset it
-            err = "多模态解码失败（错误码 " + std::to_string(resEval) + "）";
-            return false;
-        }
-        nDecoded = (int32_t) ((llama_pos) newPos - (llama_pos) m_kvSize);
-        m_kvSize = (size_t) newPos;
-        m_kvHasMedia = true; // The multimodal path always contains image embeddings
-        m_decodedText = prompt;
-        m_decodedTokens.clear();
-
-        mtmd_input_chunks_free(chunks);
-        for (auto * b : bitmaps) {
-            mtmd_bitmap_free(b);
-        }
-    } else {
-        // -- Text-only path --
-        // 3. Tokenize (parse_special=true: special tokens such as <|im_start|> in the template must be parsed)
-        std::vector<llama_token> promptTokens(prompt.size() + 16);
-        int32_t nTok = llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(),
-                                      promptTokens.data(), (int32_t) promptTokens.size(), false, true);
-        if (nTok < 0) {
-            promptTokens.resize((size_t) -nTok);
-            nTok = llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(),
+    // Tokenize (parse_special=true: special tokens such as <|im_start|> in the template must be parsed)
+    std::vector<llama_token> promptTokens(plan.prompt.size() + 16);
+    int32_t nTok = llama_tokenize(vocab, plan.prompt.c_str(), (int32_t) plan.prompt.size(),
                                   promptTokens.data(), (int32_t) promptTokens.size(), false, true);
-        }
-        if (nTok <= 0) {
-            llama_batch_free(batch);
-            err = "提示词分词结果为空";
-            return false;
-        }
-        promptTokens.resize((size_t) nTok);
+    if (nTok < 0) {
+        promptTokens.resize((size_t) -nTok);
+        nTok = llama_tokenize(vocab, plan.prompt.c_str(), (int32_t) plan.prompt.size(),
+                              promptTokens.data(), (int32_t) promptTokens.size(), false, true);
+    }
+    if (nTok <= 0) {
+        err = "提示词分词结果为空";
+        return false;
+    }
+    promptTokens.resize((size_t) nTok);
 
-        if (llama_vocab_get_add_bos(vocab)) {
-            const llama_token tokBos = llama_vocab_bos(vocab);
-            if (promptTokens.empty() || promptTokens.front() != tokBos) {
-                promptTokens.insert(promptTokens.begin(), tokBos);
-            }
+    if (llama_vocab_get_add_bos(vocab)) {
+        const llama_token tokBos = llama_vocab_bos(vocab);
+        if (promptTokens.empty() || promptTokens.front() != tokBos) {
+            promptTokens.insert(promptTokens.begin(), tokBos);
         }
-
-        size_t commonTokens = 0;
-        if (reuse) {
-            const size_t decodedBefore = m_decodedTokens.size();
-            const size_t limit = std::min(m_decodedTokens.size(), promptTokens.size());
-            while (commonTokens < limit
-                   && m_decodedTokens[commonTokens] == promptTokens[commonTokens]) {
-                commonTokens++;
-            }
-            if (commonTokens < m_decodedTokens.size()) {
-                const bool trimmed = commonTokens > 0
-                    && commonTokens <= m_kvSize
-                    && llama_memory_seq_rm(llama_get_memory(m_ctx), 0,
-                                          (llama_pos) commonTokens, -1);
-                if (trimmed) {
-                    m_kvSize = commonTokens;
-                    m_decodedTokens.resize(commonTokens);
-                } else {
-                    commonTokens = 0;
-                }
-            }
-            if (getenv("QLLAMA_DEBUG_PROMPT") && commonTokens < decodedBefore) {
-                fprintf(stderr, "[KV partial reuse] kept %zu tokens, truncated KV after the divergence\n", commonTokens);
-            }
-        }
-        if (commonTokens == 0) {
-            reuse = false;
-        }
-
-        std::vector<llama_token> tokens(promptTokens.begin() + (long) commonTokens,
-                                        promptTokens.end());
-
-        if (tokens.empty()) {
-            llama_batch_free(batch);
-            err = "本轮新增提示词 token 为空";
-            return false;
-        }
-
-        // 4. Decode the prompt: when reusing, continue decoding from the end of the KV; otherwise clear the KV and decode from scratch
-        if (!reuse) {
-            llama_memory_clear(llama_get_memory(m_ctx), true);
-            m_kvSize = 0;
-            m_kvHasMedia = false;
-            m_decodedText.clear();
-            m_decodedTokens.clear();
-        }
-        // The start position must be read after clearing the KV (trimming/clearing the conversation triggers a full recompute)
-        const int32_t startPos = (int32_t) m_kvSize;
-
-        const int32_t nPrompt = (int32_t) tokens.size();
-        for (int32_t pos = 0; pos < nPrompt; pos += (int32_t) m_nBatch) {
-            const int32_t chunk = std::min<int32_t>((int32_t) m_nBatch, nPrompt - pos);
-            batch.n_tokens = chunk;
-            for (int32_t i = 0; i < chunk; i++) {
-                batch.token   [i]    = tokens[pos + i];
-                batch.pos     [i]    = startPos + pos + i;
-                batch.n_seq_id[i]    = 1;
-                batch.seq_id  [i][0] = 0;
-                batch.logits  [i]    = false;
-            }
-            batch.logits[chunk - 1] = true; // Only the logits of the last prompt token are needed for sampling
-            const int32_t code = llama_decode(m_ctx, batch);
-            if (code != 0) {
-                llama_batch_free(batch);
-                m_kvSize = 0;
-                m_kvHasMedia = false;
-                m_decodedText.clear();
-                m_decodedTokens.clear();
-                llama_memory_clear(llama_get_memory(m_ctx), true); // KV state is unreliable after a failure; reset it
-                err = decodeError(code);
-                return false;
-            }
-            m_kvSize += (size_t) chunk;
-        }
-        m_decodedText = prompt;
-        m_decodedTokens.insert(m_decodedTokens.end(), tokens.begin(), tokens.end());
-        nDecoded = nPrompt;
     }
 
-    result.prompt_tokens = nDecoded;
-    if (onContext) {
-        onContext(m_kvSize, m_nCtx); // Context usage after prompt decoding completes
+    bool reuse = plan.reuse;
+    size_t commonTokens = 0;
+    if (reuse) {
+        const size_t decodedBefore = m_decodedTokens.size();
+        const size_t limit = std::min(m_decodedTokens.size(), promptTokens.size());
+        while (commonTokens < limit
+               && m_decodedTokens[commonTokens] == promptTokens[commonTokens]) {
+            commonTokens++;
+        }
+        if (commonTokens < m_decodedTokens.size()) {
+            const bool trimmed = commonTokens > 0
+                && commonTokens <= m_kvSize
+                && llama_memory_seq_rm(llama_get_memory(m_ctx), 0,
+                                      (llama_pos) commonTokens, -1);
+            if (trimmed) {
+                m_kvSize = commonTokens;
+                m_decodedTokens.resize(commonTokens);
+            } else {
+                commonTokens = 0;
+            }
+        }
+        if (getenv("QLLAMA_DEBUG_PROMPT") && commonTokens < decodedBefore) {
+            fprintf(stderr, "[KV partial reuse] kept %zu tokens, truncated KV after the divergence\n", commonTokens);
+        }
     }
+    if (commonTokens == 0) {
+        reuse = false;
+    }
+
+    std::vector<llama_token> tokens(promptTokens.begin() + (long) commonTokens,
+                                    promptTokens.end());
+    if (tokens.empty()) {
+        err = "本轮新增提示词 token 为空";
+        return false;
+    }
+
+    // Decode the prompt: when reusing, continue decoding from the end of the KV; otherwise clear the KV and decode from scratch
+    if (!reuse) {
+        resetKv();
+    }
+    // The start position must be read after clearing the KV (trimming/clearing the conversation triggers a full recompute)
+    const int32_t startPos = (int32_t) m_kvSize;
+
+    const int32_t nPrompt = (int32_t) tokens.size();
+    for (int32_t pos = 0; pos < nPrompt; pos += (int32_t) m_nBatch) {
+        const int32_t chunk = std::min<int32_t>((int32_t) m_nBatch, nPrompt - pos);
+        batch.n_tokens = chunk;
+        for (int32_t i = 0; i < chunk; i++) {
+            batch.token   [i]    = tokens[pos + i];
+            batch.pos     [i]    = startPos + pos + i;
+            batch.n_seq_id[i]    = 1;
+            batch.seq_id  [i][0] = 0;
+            batch.logits  [i]    = false;
+        }
+        batch.logits[chunk - 1] = true; // Only the logits of the last prompt token are needed for sampling
+        const int32_t code = llama_decode(m_ctx, batch);
+        if (code != 0) {
+            resetKv(); // KV state is unreliable after a failure; reset it
+            err = decodeError(code);
+            return false;
+        }
+        m_kvSize += (size_t) chunk;
+    }
+    m_decodedText = plan.prompt;
+    m_decodedTokens.insert(m_decodedTokens.end(), tokens.begin(), tokens.end());
+    decodedTokens = nPrompt;
+    return true;
+}
+
+bool LlamaChat::generateReply(const ChatOptions & opts,
+                              const std::function<void(const std::string &)> & onPiece,
+                              const std::atomic_bool & stopFlag,
+                              const std::function<void(size_t, size_t)> & onContext,
+                              llama_batch & batch,
+                              ChatResult & result,
+                              std::string & replyRaw,
+                              int32_t & generatedTokens,
+                              bool & limitReached,
+                              std::string & err) {
+    const llama_vocab * vocab = llama_model_get_vocab(m_model);
 
     // Sampler chain: top-k → top-p → min-p → temperature → distribution sampling
-    llama_sampler * smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(opts.top_k));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(opts.top_p, 1));
-    llama_sampler_chain_add(smpl, llama_sampler_init_min_p(opts.min_p, 1));
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(opts.temperature));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(opts.seed));
+    std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> smpl(
+        llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
+    llama_sampler_chain_add(smpl.get(), llama_sampler_init_top_k(opts.top_k));
+    llama_sampler_chain_add(smpl.get(), llama_sampler_init_top_p(opts.top_p, 1));
+    llama_sampler_chain_add(smpl.get(), llama_sampler_init_min_p(opts.min_p, 1));
+    llama_sampler_chain_add(smpl.get(), llama_sampler_init_temp(opts.temperature));
+    llama_sampler_chain_add(smpl.get(), llama_sampler_init_dist(opts.seed));
 
     // Token-by-token generation
     char pieceBuf[512];
-
-    const auto t0 = std::chrono::steady_clock::now();
-    int32_t nGen = 0;
-    std::string replyRaw;
-    bool limitReached = false;
-    while (nGen < opts.n_predict) {
+    generatedTokens = 0;
+    replyRaw.clear();
+    limitReached = false;
+    while (generatedTokens < opts.n_predict) {
         if (stopFlag.load(std::memory_order_relaxed)) {
             result.stopped = true; // Partial text is valid, but the caller needs to know the result was stopped
             break;
@@ -695,11 +745,11 @@ bool LlamaChat::chat(const std::vector<ChatMessage> & history,
             break;
         }
 
-        const llama_token tok = llama_sampler_sample(smpl, m_ctx, -1);
-        llama_sampler_accept(smpl, tok);
+        const llama_token tok = llama_sampler_sample(smpl.get(), m_ctx, -1);
+        llama_sampler_accept(smpl.get(), tok);
         const bool isEog = llama_vocab_is_eog(vocab, tok);
 
-        // Special tokens (e.g., <think>) render as empty; EOG does not enter user-visible text either
+        // Special tokens (e.g.,  thinking) render as empty; EOG does not enter user-visible text either
         if (!isEog) {
             const int32_t pieceLen = llama_token_to_piece(vocab, tok, pieceBuf, sizeof(pieceBuf) - 1, 0, false);
             if (pieceLen > 0) {
@@ -724,20 +774,10 @@ bool LlamaChat::chat(const std::vector<ChatMessage> & history,
         if (code != 0) {
             if (isEog) {
                 // Reply is complete; if decoding the end marker fails, reset the KV so the next turn recomputes in full automatically
-                m_kvSize = 0;
-                m_kvHasMedia = false;
-                m_decodedText.clear();
-                m_decodedTokens.clear();
-                llama_memory_clear(llama_get_memory(m_ctx), true);
+                resetKv();
                 break;
             }
-            llama_batch_free(batch);
-            llama_sampler_free(smpl);
-            m_kvSize = 0;
-            m_kvHasMedia = false;
-            m_decodedText.clear();
-            m_decodedTokens.clear();
-            llama_memory_clear(llama_get_memory(m_ctx), true);
+            resetKv();
             err = decodeError(code);
             return false;
         }
@@ -746,15 +786,18 @@ bool LlamaChat::chat(const std::vector<ChatMessage> & history,
         if (isEog) {
             break; // The model is done (EOS / EOT or another end marker)
         }
-        nGen++;
-        if (onContext && (nGen % 8 == 0)) {
+        generatedTokens++;
+        if (onContext && (generatedTokens % 8 == 0)) {
             onContext(m_kvSize, m_nCtx); // Updated every 8 tokens during generation
         }
     }
+    return true;
+}
 
-    llama_sampler_free(smpl);
-    llama_batch_free(batch);
-
+void LlamaChat::alignStateText(const std::vector<ChatMessage> & effective,
+                               const ChatOptions & opts,
+                               const std::string & prompt,
+                               const std::string & replyRaw) {
     // Render alignment (ensures the next turn's rendered text shares a prefix with the decoded text):
     // rebuild the state text with the renderer itself -- append an empty user placeholder to the end of the full history (including this turn's reply),
     // so the last assistant message renders as a "history message" (without a thinking block or generation prompt),
@@ -762,34 +805,29 @@ bool LlamaChat::chat(const std::vector<ChatMessage> & history,
     // token-level comparison truncates the KV at tokenization divergence; when text alignment fails, the next turn recomputes in full automatically.
     std::string stateRender;
     std::string tmpErr;
-    {
-        std::vector<ChatMessage> stateHistory = effective;
-        stateHistory.push_back(ChatMessage{"assistant", replyRaw});
-        stateHistory.push_back(ChatMessage{"user", ""}); // Empty user placeholder
-        if (renderPrompt(stateHistory, opts, stateRender, tmpErr, /* skipEmpty */ false, /* withGenPrompt */ false)) {
-            // Empty user placeholder part: obtained by rendering a single empty user message separately
-            std::string emptyUserPart;
-            if (renderPrompt({{"user", ""}}, opts, emptyUserPart, tmpErr, /* skipEmpty */ false, /* withGenPrompt */ false)
-                && stateRender.size() >= emptyUserPart.size()
-                && stateRender.compare(stateRender.size() - emptyUserPart.size(),
-                                       emptyUserPart.size(), emptyUserPart) == 0) {
-                m_decodedText = stateRender.substr(0, stateRender.size() - emptyUserPart.size());
-            } else {
-                m_decodedText = stateRender; // Fallback: use the whole result as state text if placeholder detection fails
-            }
+    std::vector<ChatMessage> stateHistory = effective;
+    stateHistory.push_back(ChatMessage{"assistant", replyRaw});
+    stateHistory.push_back(ChatMessage{"user", ""}); // Empty user placeholder
+    if (renderPrompt(stateHistory, opts, stateRender, tmpErr, /* skipEmpty */ false, /* withGenPrompt */ false)) {
+        // Empty user placeholder part: obtained by rendering a single empty user message separately
+        std::string emptyUserPart;
+        if (renderPrompt({{"user", ""}}, opts, emptyUserPart, tmpErr, /* skipEmpty */ false, /* withGenPrompt */ false)
+            && stateRender.size() >= emptyUserPart.size()
+            && stateRender.compare(stateRender.size() - emptyUserPart.size(),
+                                   emptyUserPart.size(), emptyUserPart) == 0) {
+            m_decodedText = stateRender.substr(0, stateRender.size() - emptyUserPart.size());
         } else {
-            m_decodedText = prompt; // Fallback: revert to the old alignment method if rendering fails
+            m_decodedText = stateRender; // Fallback: use the whole result as state text if placeholder detection fails
         }
+    } else {
+        m_decodedText = prompt; // Fallback: revert to the old alignment method if rendering fails
     }
+}
 
-    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    result.generated_tokens = nGen;
-    result.tokens_per_sec   = secs > 0.0 ? (double) nGen / secs : 0.0;
-    result.context_tokens   = (int32_t) m_kvSize;
-    result.context_capacity = (int32_t) m_nCtx;
-    result.context_limit_reached = limitReached;
-    if (onContext) {
-        onContext(m_kvSize, m_nCtx);
-    }
-    return true;
+void LlamaChat::resetKv() {
+    m_kvSize = 0;
+    m_kvHasMedia = false;
+    m_decodedText.clear();
+    m_decodedTokens.clear();
+    llama_memory_clear(llama_get_memory(m_ctx), true);
 }
