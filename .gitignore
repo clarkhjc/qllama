@@ -9,3 +9,4 @@ dist/
 .cache/
 
 docs/llama_cpp_tutorial.md
+docs/llama_cpp_learn/
