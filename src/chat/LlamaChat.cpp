@@ -64,6 +64,8 @@ LlamaChat::~LlamaChat() {
     unload();
 }
 
+// Loads a GGUF model and optional mmproj projector, creates the llama context, and reads the
+// chat template. When stopFlag is set, the progress callback aborts a long model load early.
 bool LlamaChat::load(const std::string & modelPath, const ChatOptions & opts, std::string & err,
                      const std::atomic_bool * stopFlag) {
     unload();
@@ -186,6 +188,7 @@ bool LlamaChat::load(const std::string & modelPath, const ChatOptions & opts, st
     return true;
 }
 
+// Releases the multimodal projector, chat templates, context, and model. Safe to call repeatedly.
 void LlamaChat::unload() {
     m_mtmd.reset();
     m_tmpls.reset();
@@ -204,6 +207,7 @@ void LlamaChat::unload() {
     }
 }
 
+// Returns llama.cpp's human-readable model description, or an empty string when no model is loaded.
 std::string LlamaChat::modelDesc() const {
     if (!m_model) {
         return {};
@@ -216,12 +220,26 @@ std::string LlamaChat::modelDesc() const {
     return std::string(buf, (size_t) n);
 }
 
+// Applies the model's chat template to `history`. `skipEmpty` controls whether empty messages are
+// rendered, and `withGenPrompt` controls whether the trailing assistant generation prompt is added.
 bool LlamaChat::renderPrompt(const std::vector<ChatMessage> & history,
                              const ChatOptions & opts,
                              std::string & promptOut,
                              std::string & err,
                              bool skipEmpty,
                              bool withGenPrompt) const {
+    const bool debugPrompt = getenv("QLLAMA_DEBUG_PROMPT") != nullptr;
+    if (debugPrompt) {
+        fprintf(stderr, "\n===== renderPrompt input =====\n");
+        fprintf(stderr, "skipEmpty=%d withGenPrompt=%d messages=%zu\n",
+                skipEmpty ? 1 : 0, withGenPrompt ? 1 : 0, history.size());
+        for (size_t i = 0; i < history.size(); i++) {
+            const ChatMessage & m = history[i];
+            fprintf(stderr, "[%zu] role=%s images=%zu\n%s\n---\n",
+                    i, m.role.c_str(), m.imagePaths.size(), m.content.c_str());
+        }
+    }
+
     std::vector<common_chat_msg> msgs;
     msgs.reserve(history.size());
     for (const auto & m : history) {
@@ -246,9 +264,9 @@ bool LlamaChat::renderPrompt(const std::vector<ChatMessage> & history,
     const common_chat_params cparams = common_chat_templates_apply(m_tmpls.get(), inputs);
     promptOut = cparams.prompt.str();
 
-    // Debug: with QLLAMA_DEBUG_PROMPT=1, print the prompts rendered by both methods to help diagnose template issues
-    if (getenv("QLLAMA_DEBUG_PROMPT")) {
-        fprintf(stderr, "\n===== Prompt (common_chat_templates) =====\n%s\n===== End =====\n", promptOut.c_str());
+    // Debug: with QLLAMA_DEBUG_PROMPT=1, print the rendered prompt and the alternative template result
+    if (debugPrompt) {
+        fprintf(stderr, "\n===== renderPrompt output =====\n%s\n===== End =====\n", promptOut.c_str());
 
         std::vector<llama_chat_message> cmsgs;
         for (const auto & m : history) {
@@ -272,6 +290,8 @@ bool LlamaChat::renderPrompt(const std::vector<ChatMessage> & history,
     return true;
 }
 
+// Runs one blocking generation turn: prepares and trims the history, decodes the prompt with KV
+// reuse, streams sampled tokens through onPiece, and updates the KV/state for the next turn.
 bool LlamaChat::chat(const std::vector<ChatMessage> & history,
                      const ChatOptions & opts,
                      const std::function<void(const std::string &)> & onPiece,
@@ -355,6 +375,11 @@ bool LlamaChat::chat(const std::vector<ChatMessage> & history,
     return true;
 }
 
+// Copies the conversation into `effective`, validates image paths, and drops images that no
+// longer exist from historical messages. A missing image in the current (last) message still
+// fails the turn; for older messages, its path and corresponding <__media__> marker are removed
+// and result.missing_images is incremented. Returns false only when the current message cannot
+// be used because one of its images is unreadable.
 bool LlamaChat::prepareHistory(const std::vector<ChatMessage> & history,
                                std::vector<ChatMessage> & effective,
                                ChatResult & result,
@@ -391,6 +416,8 @@ bool LlamaChat::prepareHistory(const std::vector<ChatMessage> & history,
             if (pos == std::string::npos) {
                 break;
             }
+            // The UI prepends all media markers to the start of the content,
+            // so deleting the first remaining marker is equivalent here.
             m.content.erase(pos, mediaMarker.size());
         }
         m.imagePaths = std::move(kept);
@@ -398,6 +425,7 @@ bool LlamaChat::prepareHistory(const std::vector<ChatMessage> & history,
     return true;
 }
 
+// Estimates the prompt size in tokens, including BOS and a conservative reserve for each image.
 int32_t LlamaChat::estimatePromptTokens(const std::string & text) const {
     const llama_vocab * vocab = llama_model_get_vocab(m_model);
     std::vector<llama_token> tokens(text.size() + 16);
@@ -417,6 +445,8 @@ int32_t LlamaChat::estimatePromptTokens(const std::string & text) const {
     return total;
 }
 
+// Renders the prompt and, when auto_trim is enabled, removes the oldest complete turns until the
+// prompt fits the context budget. Returns the number of omitted messages via omittedMessages.
 bool LlamaChat::renderWithContextBudget(std::vector<ChatMessage> & effective,
                                         const ChatOptions & opts,
                                         std::string & prompt,
@@ -473,6 +503,8 @@ bool LlamaChat::renderWithContextBudget(std::vector<ChatMessage> & effective,
     return true;
 }
 
+// Builds the decoding plan: detects whether the rendered prompt extends the cached KV prefix,
+// rejects prompts with images when mmproj is missing, and collects image paths in history order.
 bool LlamaChat::planPrompt(const std::vector<ChatMessage> & effective,
                            const std::string & prompt,
                            PromptPlan & plan,
@@ -530,6 +562,8 @@ bool LlamaChat::planPrompt(const std::vector<ChatMessage> & effective,
     return true;
 }
 
+// Tokenizes text and image placeholders together, then decodes all chunks through mtmd. Prompts
+// containing images always clear the KV and recompute from scratch.
 bool LlamaChat::decodeMultimodalPrompt(const PromptPlan & plan,
                                        int32_t & decodedTokens,
                                        std::string & err) {
@@ -612,6 +646,8 @@ bool LlamaChat::decodeMultimodalPrompt(const PromptPlan & plan,
     return true;
 }
 
+// Tokenizes the prompt, reuses the longest common token prefix when possible, and decodes only
+// the remaining tokens in n_batch-sized chunks.
 bool LlamaChat::decodeTextPrompt(const PromptPlan & plan,
                                  llama_batch & batch,
                                  int32_t & decodedTokens,
@@ -652,8 +688,7 @@ bool LlamaChat::decodeTextPrompt(const PromptPlan & plan,
         if (commonTokens < m_decodedTokens.size()) {
             const bool trimmed = commonTokens > 0
                 && commonTokens <= m_kvSize
-                && llama_memory_seq_rm(llama_get_memory(m_ctx), 0,
-                                      (llama_pos) commonTokens, -1);
+                && llama_memory_seq_rm(llama_get_memory(m_ctx), 0,(llama_pos) commonTokens, -1);
             if (trimmed) {
                 m_kvSize = commonTokens;
                 m_decodedTokens.resize(commonTokens);
@@ -709,6 +744,8 @@ bool LlamaChat::decodeTextPrompt(const PromptPlan & plan,
     return true;
 }
 
+// Samples and decodes reply tokens until EOG, n_predict, the context limit, or a user stop.
+// Non-EOG tokens are streamed through onPiece and progress is reported through onContext.
 bool LlamaChat::generateReply(const ChatOptions & opts,
                               const std::function<void(const std::string &)> & onPiece,
                               const std::atomic_bool & stopFlag,
@@ -794,6 +831,8 @@ bool LlamaChat::generateReply(const ChatOptions & opts,
     return true;
 }
 
+// Rebuilds m_decodedText so it matches the next turn's full rendering, allowing the text-prefix
+// KV reuse check to succeed without re-decoding the assistant reply.
 void LlamaChat::alignStateText(const std::vector<ChatMessage> & effective,
                                const ChatOptions & opts,
                                const std::string & prompt,
@@ -824,6 +863,7 @@ void LlamaChat::alignStateText(const std::vector<ChatMessage> & effective,
     }
 }
 
+// Clears the KV cache and all bookkeeping that tracks the decoded prefix.
 void LlamaChat::resetKv() {
     m_kvSize = 0;
     m_kvHasMedia = false;
