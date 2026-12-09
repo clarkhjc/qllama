@@ -129,3 +129,15 @@ add_test(NAME qllama_core_tests COMMAND qllama_tests)
 # If the Markdown regression test ever loops again, fail through the ctest timeout
 # instead of hanging forever.
 set_tests_properties(qllama_core_tests PROPERTIES TIMEOUT 30)
+
+# ---------- Model-backed KV branch tests (regenerate / edit / follow-up) ----------
+# Requires a GGUF model: run with
+#   QLLAMA_TEST_MODEL=<model.gguf> ctest --test-dir build --output-on-failure
+# Without the variable the test reports skipped (exit code 77) instead of failing.
+add_executable(qllama_kv_tests tests/chat_branch_tests.cpp ${LLAMA_SRCS})
+target_include_directories(qllama_kv_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qllama_kv_tests PRIVATE llamacpp_deps)
+add_test(NAME qllama_kv_branch_tests COMMAND qllama_kv_tests)
+set_tests_properties(qllama_kv_branch_tests PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 300)
