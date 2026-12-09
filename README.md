@@ -48,7 +48,7 @@ open build/qllama.app
 
 1. Pick a GGUF model and click "Load Model", or download one from Hugging Face via "Manage Models";
 2. Adjust sampling, context, theme, language and projector settings in "Settings" (some changes require a model reload);
-3. `Enter` sends, `Shift+Enter` inserts a newline; stop generation at any time; attach multiple images;
+3. `Enter` sends, `Shift+Enter` inserts a newline, `↑`/`↓` recall previously sent messages (`Esc` restores the draft); stop generation at any time; attach multiple images;
 4. Use the session list on the left to create / switch / rename / export (Markdown or JSON) / delete conversations. Chats are saved automatically and restored on restart.
 
 ## Packaging

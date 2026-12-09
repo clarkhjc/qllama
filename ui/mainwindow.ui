@@ -353,7 +353,7 @@
              </size>
             </property>
             <property name="placeholderText">
-             <string>输入消息，Enter 发送，Shift+Enter 换行</string>
+             <string>输入消息，Enter 发送，Shift+Enter 换行，↑/↓ 翻出历史</string>
             </property>
            </widget>
           </item>

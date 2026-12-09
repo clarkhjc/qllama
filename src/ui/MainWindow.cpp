@@ -2,6 +2,7 @@
 #include "common/I18n.h"
 #include "common/ModelFiles.h"
 #include "chat/Markdown.h"
+#include "session/InputHistory.h"
 #include "ui/ModelManageDialog.h"
 #include "common/Theme.h"
 
@@ -27,6 +28,7 @@
 #include <QIcon>
 #include <QImage>
 #include <QInputDialog>
+#include <QInputMethodEvent>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLinearGradient>
@@ -703,6 +705,7 @@ void MainWindow::onSend() {
     appendUserMessage(text, m_attachedImages, nowMs, m_history.size() - 1);
     m_attachedImages.clear();
     refreshImageStrip();
+    recordInputHistory(text);
     ui.input->clear();
 
     // Session: auto-title on the first message and persist immediately (so a crash cannot lose this question).
@@ -940,6 +943,7 @@ void MainWindow::applyUserMessageEdit(int messageIndex, const QString & text) {
         editedMsg.timestampMs = QDateTime::currentMSecsSinceEpoch();
     }
     m_history.append(editedMsg);
+    recordInputHistory(trimmed); // An edited prompt counts as sent; image-only edits are skipped
     if (messageIndex == 0 && !m_titleManual) {
         m_sessionTitle.clear(); // The auto title is derived from the first user message
     }
@@ -1001,6 +1005,8 @@ void MainWindow::onClearChat() {
         return;
     }
     m_history.clear();
+    m_inputHistory.clear();
+    resetInputHistory();
     m_contextSummary.clear();
     m_pendingCompressCount = 0;
     // All old position offsets become invalid after clearing the document; reset the streaming anchor fields
@@ -1125,6 +1131,8 @@ bool MainWindow::startNewSession() {
     m_titleManual    = false;
     m_sessionDirty   = false;
     m_history.clear();
+    m_inputHistory.clear();
+    resetInputHistory();
     m_contextSummary.clear();
     m_pendingCompressCount = 0;
     resetStreamingAnchors();
@@ -1175,6 +1183,8 @@ bool MainWindow::switchToSession(const QString & id) {
     m_titleManual      = session.titleManual;
     m_sessionDirty     = false;
     m_history          = session.messages;
+    m_inputHistory     = session.inputHistory;
+    resetInputHistory();
     m_contextSummary   = session.contextSummary;
     m_pendingCompressCount = 0;
     resetStreamingAnchors();
@@ -1228,6 +1238,7 @@ Session MainWindow::currentSessionSnapshot() const {
     session.titleManual    = m_titleManual;
     session.contextSummary = m_contextSummary;
     session.messages       = m_history;
+    session.inputHistory   = m_inputHistory;
     return session;
 }
 
@@ -2318,6 +2329,11 @@ void MainWindow::closeEvent(QCloseEvent * event) {
 }
 
 bool MainWindow::eventFilter(QObject * watched, QEvent * event) {
+    if (watched == ui.input && event->type() == QEvent::InputMethod) {
+        // While an IME preedit is active, Up/Down select candidates and must reach the input method.
+        auto * ime = static_cast<QInputMethodEvent *>(event);
+        m_inputComposing = !ime->preeditString().isEmpty();
+    }
     if (watched == ui.input && event->type() == QEvent::KeyPress) {
         auto * ke = static_cast<QKeyEvent *>(event);
         const bool isEnter = ke->key() == Qt::Key_Return || ke->key() == Qt::Key_Enter;
@@ -2325,6 +2341,88 @@ bool MainWindow::eventFilter(QObject * watched, QEvent * event) {
             onSend(); // Enter sends, Shift+Enter inserts a newline
             return true;
         }
+        if (handleInputHistoryKey(ke)) {
+            return true;
+        }
     }
     return QMainWindow::eventFilter(watched, event);
+}
+
+// Up/Down recall sent prompts (terminal convention). Up is only hijacked at the very start of the
+// input, so caret movement inside multi-line drafts keeps working; once browsing, the arrows switch
+// entries unconditionally and Esc restores the draft saved before browsing started.
+bool MainWindow::handleInputHistoryKey(QKeyEvent * ke) {
+    // Shift/Ctrl/Alt/Meta keep their editing meaning (selection, word jumps); keypad arrows are fine.
+    const Qt::KeyboardModifiers mods =
+        ke->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier);
+    if (m_inputComposing || mods != Qt::NoModifier || m_inputHistory.isEmpty()) {
+        return false;
+    }
+    if (ke->key() == Qt::Key_Escape && m_inputHistoryIndex >= 0) {
+        restoreInputDraft();
+        return true;
+    }
+    if (ke->key() == Qt::Key_Up) {
+        if (m_inputHistoryIndex >= 0) {
+            showInputHistory(qMax(0, m_inputHistoryIndex - 1)); // Stay on the oldest entry
+            return true;
+        }
+        const QTextCursor cur = ui.input->textCursor();
+        if (!cur.hasSelection() && cur.position() == 0) {
+            m_inputDraft = ui.input->toPlainText();
+            showInputHistory(m_inputHistory.size() - 1);
+            return true;
+        }
+        return false;
+    }
+    if (ke->key() == Qt::Key_Down && m_inputHistoryIndex >= 0) {
+        if (m_inputHistoryIndex + 1 < m_inputHistory.size()) {
+            showInputHistory(m_inputHistoryIndex + 1);
+        } else {
+            restoreInputDraft(); // Walked past the newest entry: bring the draft back
+        }
+        return true;
+    }
+    return false;
+}
+
+void MainWindow::showInputHistory(int index) {
+    if (index < 0 || index >= m_inputHistory.size()) {
+        return;
+    }
+    m_inputHistoryIndex = index;
+    setInputText(m_inputHistory.at(index));
+}
+
+void MainWindow::restoreInputDraft() {
+    m_inputHistoryIndex = -1;
+    const QString draft = m_inputDraft;
+    m_inputDraft.clear();
+    setInputText(draft);
+}
+
+void MainWindow::resetInputHistory() {
+    if (m_inputHistoryIndex >= 0) {
+        // Leave browsing by putting the pre-browse draft back: new/switch/clear session must not
+        // leave a recalled prompt from the old context sitting in the input box.
+        const QString draft = m_inputDraft;
+        m_inputHistoryIndex = -1;
+        m_inputDraft.clear();
+        setInputText(draft);
+        return;
+    }
+    m_inputHistoryIndex = -1;
+    m_inputDraft.clear();
+}
+
+void MainWindow::setInputText(const QString & text) {
+    ui.input->setPlainText(text);
+    QTextCursor cur = ui.input->textCursor();
+    cur.movePosition(QTextCursor::End);
+    ui.input->setTextCursor(cur);
+}
+
+void MainWindow::recordInputHistory(const QString & text) {
+    InputHistory::append(m_inputHistory, text);
+    resetInputHistory();
 }

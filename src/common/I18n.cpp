@@ -32,7 +32,7 @@ const QHash<QString, QString> & zhToEn() {
         {QStringLiteral("清空对话"), QStringLiteral("Clear Chat")},
         {QStringLiteral("配置…"), QStringLiteral("Settings…")},
         {QStringLiteral("打开配置页面（精简配置 / 全量配置）"), QStringLiteral("Open settings (Basic / Advanced)")},
-        {QStringLiteral("输入消息，Enter 发送，Shift+Enter 换行"), QStringLiteral("Type a message. Enter to send, Shift+Enter for a new line")},
+        {QStringLiteral("输入消息，Enter 发送，Shift+Enter 换行，↑/↓ 翻出历史"), QStringLiteral("Type a message. Enter to send, Shift+Enter for a new line; ↑/↓ to recall sent messages")},
         {QStringLiteral("添加图片"), QStringLiteral("Add Image")},
         {QStringLiteral("随下一条消息发送图片（需要模型加载了 mmproj 投影模型）"), QStringLiteral("Attach images to the next message (requires an mmproj projector)")},
         {QStringLiteral("发送"), QStringLiteral("Send")},

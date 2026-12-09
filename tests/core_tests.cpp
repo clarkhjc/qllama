@@ -1,12 +1,16 @@
 #include "chat/Markdown.h"
 #include "common/I18n.h"
 #include "common/ModelFiles.h"
+#include "session/InputHistory.h"
 #include "session/SessionStore.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSaveFile>
 #include <QTemporaryDir>
 
@@ -138,6 +142,7 @@ void testSessionRoundTrip() {
     };
     input.messages[0].timestampMs = 1720000000123LL;
     input.messages[1].timestampMs = 1720000000456LL;
+    input.inputHistory = {QStringLiteral("first prompt"), QStringLiteral("second prompt")};
 
     SessionStore writer(tmp.path());
     check(writer.save(input), "session save must succeed");
@@ -158,6 +163,7 @@ void testSessionRoundTrip() {
               && output.messages[0].timestampMs == input.messages[0].timestampMs
               && output.messages[1].timestampMs == input.messages[1].timestampMs,
           "message timestamps must round-trip");
+    check(output.inputHistory == input.inputHistory, "input history must round-trip");
 
     check(QFile::remove(QDir(tmp.path()).filePath(QStringLiteral("index.json"))),
           "index must be removable for recovery test");
@@ -225,6 +231,101 @@ void testSessionRejectsUnsafeIds() {
     badAbsolute.meta.createdAt = badAbsolute.meta.updatedAt = QDateTime::currentDateTimeUtc();
     check(!store.save(badAbsolute), "save must reject absolute paths in ids");
     check(store.sessions().isEmpty(), "unsafe ids must not enter the session index");
+}
+
+void testSessionInputHistoryMigration() {
+    // Sessions saved before input history existed have no "inputHistory" field; the input box must
+    // still recall their prompts, derived from the user messages that compression has not removed.
+    QTemporaryDir tmp;
+    check(tmp.isValid(), "temporary directory must be created for input history migration test");
+    if (!tmp.isValid()) {
+        return;
+    }
+
+    auto userMessage = [](const QString & content) {
+        QJsonObject m;
+        m.insert("role", QStringLiteral("user"));
+        m.insert("content", content);
+        return m;
+    };
+    QJsonObject assistant;
+    assistant.insert("role", QStringLiteral("assistant"));
+    assistant.insert("content", QStringLiteral("hi"));
+
+    QJsonArray messages;
+    messages.append(userMessage(QStringLiteral("<__media__><__media__>hello")));
+    messages.append(assistant);
+    messages.append(userMessage(QStringLiteral("  hello  "))); // Becomes an adjacent duplicate after trimming
+    messages.append(userMessage(QStringLiteral("second")));
+
+    QJsonObject legacy;
+    legacy.insert("id", QStringLiteral("legacy"));
+    legacy.insert("title", QStringLiteral("Legacy"));
+    legacy.insert("createdAt", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
+    legacy.insert("updatedAt", legacy.value("createdAt"));
+    legacy.insert("messages", messages);
+
+    QFile file(QDir(tmp.path()).filePath(QStringLiteral("legacy.json")));
+    check(file.open(QIODevice::WriteOnly), "legacy session file must open for writing");
+    check(file.write(QJsonDocument(legacy).toJson(QJsonDocument::Compact)) > 0,
+          "legacy session file must be written");
+    file.close();
+
+    SessionStore store(tmp.path());
+    Session loaded;
+    check(store.load(QStringLiteral("legacy"), loaded), "legacy session must load");
+    check(loaded.inputHistory == QStringList({QStringLiteral("hello"), QStringLiteral("second")}),
+          "legacy input history must strip media markers, trim and drop adjacent duplicates");
+
+    check(store.save(loaded), "migrated session must save");
+    SessionStore reread(tmp.path());
+    Session again;
+    check(reread.load(QStringLiteral("legacy"), again), "migrated session must reload");
+    check(again.inputHistory == loaded.inputHistory,
+          "migrated input history must be persisted explicitly");
+}
+
+void testInputHistoryRules() {
+    QStringList history;
+    InputHistory::append(history, QStringLiteral("  first  "));
+    InputHistory::append(history, QStringLiteral("first"));
+    InputHistory::append(history, QStringLiteral("   "));
+    InputHistory::append(history, QStringLiteral("second"));
+    check(history == QStringList({QStringLiteral("first"), QStringLiteral("second")}),
+          "input history append must trim, drop empties and merge adjacent duplicates");
+
+    for (int i = 0; i < InputHistory::kMaxEntries + 5; i++) {
+        InputHistory::append(history, QStringLiteral("prompt %1").arg(i));
+    }
+    check(history.size() == InputHistory::kMaxEntries,
+          "input history append must drop the oldest entries beyond the cap");
+    check(history.last() == QStringLiteral("prompt %1").arg(InputHistory::kMaxEntries + 4),
+          "the cap must keep the newest prompt");
+
+    // A session file with an explicit (possibly malformed) history field must be sanitized on load,
+    // not only the legacy migration path.
+    QTemporaryDir tmp;
+    check(tmp.isValid(), "temporary directory must be created for input history rules test");
+    if (!tmp.isValid()) {
+        return;
+    }
+    Session session;
+    session.meta.id = QStringLiteral("rules");
+    session.meta.createdAt = session.meta.updatedAt = QDateTime::currentDateTimeUtc();
+    session.inputHistory << QStringLiteral("  alpha  ") << QStringLiteral("alpha") << QString();
+    for (int i = 0; i < InputHistory::kMaxEntries + 3; i++) {
+        session.inputHistory << QStringLiteral("p%1").arg(i);
+    }
+    SessionStore store(tmp.path());
+    check(store.save(session), "session with an oversized input history must save");
+    Session loaded;
+    check(store.load(QStringLiteral("rules"), loaded), "session with an explicit input history must load");
+    check(loaded.inputHistory.size() == InputHistory::kMaxEntries,
+          "explicit input history must be capped on load");
+    check(loaded.inputHistory.first() == QStringLiteral("p3"),
+          "explicit input history must be trimmed and deduped before capping");
+    check(loaded.inputHistory.last() == QStringLiteral("p%1").arg(InputHistory::kMaxEntries + 2),
+          "load must keep the newest prompts");
 }
 
 void testI18nUniqueTranslations() {
@@ -315,6 +416,8 @@ int main(int argc, char ** argv) {
     testSessionRoundTrip();
     testSessionRemove();
     testSessionRejectsUnsafeIds();
+    testSessionInputHistoryMigration();
+    testInputHistoryRules();
     testI18nUniqueTranslations();
     testMmprojAutoDetection();
 

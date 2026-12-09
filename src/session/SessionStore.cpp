@@ -1,4 +1,5 @@
 #include "session/SessionStore.h"
+#include "session/InputHistory.h"
 #include "common/I18n.h"
 
 #include <QDir>
@@ -109,6 +110,24 @@ Session SessionStore::sessionFromJson(const QJsonObject & obj) {
         }
         s.messages.append(m);
     }
+
+    if (obj.contains("inputHistory")) {
+        const QJsonArray history = obj.value("inputHistory").toArray();
+        for (const QJsonValue & v : history) {
+            // Same trimming / adjacent dedupe / cap rules as newly sent prompts.
+            InputHistory::append(s.inputHistory, v.toString());
+        }
+    } else {
+        // Sessions written before input history existed: rebuild it from the visible user messages.
+        for (const ChatMessage & m : s.messages) {
+            if (m.role != "user") {
+                continue;
+            }
+            QString entry = QString::fromStdString(m.content);
+            entry.remove(QStringLiteral("<__media__>"));
+            InputHistory::append(s.inputHistory, entry);
+        }
+    }
     return s;
 }
 
@@ -133,6 +152,11 @@ QJsonObject SessionStore::sessionToJson(const Session & session) {
         messages.append(mo);
     }
     obj.insert("messages", messages);
+    QJsonArray inputHistory;
+    for (const QString & entry : session.inputHistory) {
+        inputHistory.append(entry);
+    }
+    obj.insert("inputHistory", inputHistory);
     return obj;
 }
 
