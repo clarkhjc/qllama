@@ -26,7 +26,7 @@ struct ChatMessage {
 // Generation parameters
 struct ChatOptions {
     // -- Applied when loading the model --
-    uint32_t n_ctx        = 4096;              // Context length (KV cache size)
+    uint32_t n_ctx        = 16384;             // Context length (KV cache size)
     uint32_t n_batch      = 512;               // Batch size for a single llama_decode call
     int32_t  n_gpu_layers = -1;                // Layers offloaded to GPU: -1 = all, 0 = CPU only
     int32_t  n_threads    = 0;                 // CPU threads: 0 = automatic
