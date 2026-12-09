@@ -1,7 +1,9 @@
 #include "chat/Markdown.h"
 #include "common/Theme.h"
 
+#include <QHash>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStringList>
 
 #include <functional>
@@ -139,6 +141,297 @@ static QStringList tableCells(const QString & line) {
     return cells;
 }
 
+// —— Fenced-code syntax highlighting ——
+// A deliberately small lexer: identifiers/keywords, numbers, strings and comments are colored;
+// everything else is emitted escaped. Unknown languages fall back to plain escaped text.
+
+struct CodeStyle {
+    bool slashLine = false;  // //
+    bool hashLine = false;   // #
+    bool dashLine = false;   // --
+    bool slashBlock = false; // /* ... */
+    bool htmlComment = false;// <!-- ... -->
+    bool luaBlock = false;   // --[[ ... ]]
+    bool tripleQuoted = false;
+    bool backtickString = false;
+};
+
+const QSet<QString> & codeKeywords(const QString & lang) {
+    static const QSet<QString> empty;
+    static const QSet<QString> common = {
+        // C / C++
+        "int", "void", "char", "short", "long", "float", "double", "bool", "unsigned", "signed",
+        "const", "static", "extern", "inline", "constexpr", "volatile", "register", "typedef",
+        "struct", "class", "enum", "union", "namespace", "using", "template", "typename",
+        "public", "private", "protected", "virtual", "override", "final", "friend", "operator",
+        "new", "delete", "this", "nullptr", "true", "false", "return", "if", "else", "for",
+        "while", "do", "switch", "case", "default", "break", "continue", "goto", "sizeof",
+        "auto", "static_cast", "dynamic_cast", "const_cast", "reinterpret_cast", "std",
+        "include", "define", "undef", "ifdef", "ifndef", "endif", "pragma",
+        // Java / Kotlin / C# / Swift / Scala / Dart
+        "abstract", "extends", "implements", "interface", "package", "import", "throws", "throw",
+        "try", "catch", "finally", "super", "instanceof", "synchronized", "volatile", "native",
+        "fun", "val", "var", "when", "object", "data", "sealed", "companion", "init", "lateinit",
+        "func", "guard", "let", "where", "protocol", "extension", "defer", "repeat", "inout",
+        "readonly", "async", "await", "yield", "get", "set", "internal", "module",
+        // JavaScript / TypeScript
+        "function", "let", "var", "const", "typeof", "instanceof", "delete", "in", "of",
+        "undefined", "null", "export", "default", "from", "as", "type", "keyof", "namespace",
+        // Rust
+        "fn", "mut", "impl", "trait", "match", "use", "mod", "pub", "crate", "self", "Self",
+        "ref", "move", "unsafe", "dyn", "Some", "None", "Ok", "Err",
+        // Go
+        "func", "package", "type", "map", "chan", "go", "defer", "select", "range", "nil",
+        "error", "byte", "rune", "uint", "uint64", "int64", "float64", "string",
+        // PHP / Ruby / Lua
+        "echo", "print", "require", "include", "foreach", "elseif", "endif", "endif",
+        "function", "end", "then", "local", "nil", "and", "or", "not", "repeat", "until",
+    };
+    static const QSet<QString> python = {
+        "def", "class", "return", "if", "elif", "else", "for", "while", "in", "not", "and",
+        "or", "is", "None", "True", "False", "import", "from", "as", "with", "try", "except",
+        "finally", "raise", "yield", "lambda", "pass", "break", "continue", "global",
+        "nonlocal", "assert", "del", "async", "await", "self", "print", "range", "len",
+        "str", "int", "float", "bool", "list", "dict", "set", "tuple",
+    };
+    static const QSet<QString> shell = {
+        "if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac",
+        "function", "in", "local", "export", "return", "exit", "echo", "cd", "set", "unset",
+        "source", "alias", "read", "shift", "test", "true", "false",
+    };
+    static const QSet<QString> sql = {
+        "select", "from", "where", "insert", "into", "values", "update", "set", "delete",
+        "create", "table", "alter", "drop", "join", "left", "right", "inner", "outer", "on",
+        "group", "by", "order", "having", "limit", "offset", "as", "and", "or", "not",
+        "null", "is", "in", "exists", "union", "all", "distinct", "case", "when", "then",
+        "else", "end", "primary", "key", "foreign", "references", "index", "view",
+    };
+    static const QSet<QString> data = {"true", "false", "null", "yes", "no", "on", "off"};
+
+    if (lang == "python" || lang == "py") return python;
+    if (lang == "shell" || lang == "bash" || lang == "sh" || lang == "zsh") return shell;
+    if (lang == "sql") return sql;
+    if (lang == "json" || lang == "yaml" || lang == "yml") return data;
+    if (lang == "c" || lang == "cpp" || lang == "c++" || lang == "objc" || lang == "objective-c"
+        || lang == "csharp" || lang == "cs" || lang == "java" || lang == "kotlin"
+        || lang == "swift" || lang == "scala" || lang == "dart" || lang == "javascript"
+        || lang == "js" || lang == "typescript" || lang == "ts" || lang == "rust"
+        || lang == "go" || lang == "php" || lang == "ruby" || lang == "lua") {
+        return common;
+    }
+    return empty;
+}
+
+CodeStyle codeStyle(const QString & lang) {
+    CodeStyle s;
+    if (lang == "python" || lang == "py") {
+        s.hashLine = true;
+        s.tripleQuoted = true;
+    } else if (lang == "shell" || lang == "bash" || lang == "sh" || lang == "zsh"
+               || lang == "ruby" || lang == "yaml" || lang == "yml") {
+        s.hashLine = true;
+    } else if (lang == "sql") {
+        s.dashLine = true;
+        s.slashBlock = true;
+    } else if (lang == "lua") {
+        s.dashLine = true;
+        s.luaBlock = true;
+    } else if (lang == "html" || lang == "xml" || lang == "svg") {
+        s.htmlComment = true;
+    } else if (lang == "css" || lang == "scss" || lang == "less") {
+        s.slashBlock = true;
+    } else if (lang == "javascript" || lang == "js" || lang == "typescript" || lang == "ts") {
+        s.slashLine = true;
+        s.slashBlock = true;
+        s.backtickString = true;
+    } else if (lang == "go") {
+        s.slashLine = true;
+        s.slashBlock = true;
+        s.backtickString = true;
+    } else if (lang == "rust") {
+        s.slashLine = true;
+        s.slashBlock = true;
+    } else if (lang == "php") {
+        s.slashLine = true;
+        s.slashBlock = true;
+        s.hashLine = true;
+    } else if (lang == "c" || lang == "cpp" || lang == "c++" || lang == "objc"
+               || lang == "objective-c" || lang == "csharp" || lang == "cs" || lang == "java"
+               || lang == "kotlin" || lang == "swift" || lang == "scala" || lang == "dart") {
+        s.slashLine = true;
+        s.slashBlock = true;
+    }
+    return s;
+}
+
+QString highlightCode(const QString & code, const QString & langRaw) {
+    const QString lang = langRaw.trimmed().toLower();
+    const QSet<QString> & keywords = codeKeywords(lang);
+    const CodeStyle style = codeStyle(lang);
+    const bool hasCommentRules = style.slashLine || style.hashLine || style.dashLine
+                                 || style.slashBlock || style.htmlComment || style.luaBlock;
+    // Unknown or plain-text blocks stay exactly as before: escaped, no coloring.
+    if (keywords.isEmpty() && !hasCommentRules) {
+        return code.toHtmlEscaped();
+    }
+
+    const ThemePalette & t = Theme::palette();
+    const QString kwColor      = Theme::css(t.codeKeyword);
+    const QString stringColor  = Theme::css(t.codeString);
+    const QString commentColor = Theme::css(t.codeComment);
+    const QString numberColor  = Theme::css(t.codeNumber);
+    const QString funcColor    = Theme::css(t.codeFunction);
+
+    QString out;
+    out.reserve(code.size() + code.size() / 3);
+    auto appendEscaped = [&out](const QString & text) { out += text.toHtmlEscaped(); };
+    auto appendSpan = [&out](const QString & color, const QString & text) {
+        out += QStringLiteral("<span style=\"color:%1;\">%2</span>")
+                   .arg(color, text.toHtmlEscaped());
+    };
+    auto lineEnd = [&code](int from) {
+        const int end = code.indexOf('\n', from);
+        return end < 0 ? code.size() : end;
+    };
+
+    const int n = code.size();
+    int i = 0;
+    while (i < n) {
+        const QChar c = code.at(i);
+
+        if (style.htmlComment && code.mid(i, 4) == QStringLiteral("<!--")) {
+            int end = code.indexOf(QStringLiteral("-->"), i + 4);
+            end = end < 0 ? n : end + 3;
+            appendSpan(commentColor, code.mid(i, end - i));
+            i = end;
+            continue;
+        }
+        if (style.luaBlock && code.mid(i, 4) == QStringLiteral("--[[")) {
+            int end = code.indexOf(QStringLiteral("]]"), i + 4);
+            end = end < 0 ? n : end + 2;
+            appendSpan(commentColor, code.mid(i, end - i));
+            i = end;
+            continue;
+        }
+        if (style.slashBlock && c == '/' && i + 1 < n && code.at(i + 1) == '*') {
+            int end = code.indexOf(QStringLiteral("*/"), i + 2);
+            end = end < 0 ? n : end + 2;
+            appendSpan(commentColor, code.mid(i, end - i));
+            i = end;
+            continue;
+        }
+        if (style.hashLine && c == '#') {
+            const int end = lineEnd(i);
+            appendSpan(commentColor, code.mid(i, end - i));
+            i = end;
+            continue;
+        }
+        if (style.dashLine && c == '-' && i + 1 < n && code.at(i + 1) == '-') {
+            const int end = lineEnd(i);
+            appendSpan(commentColor, code.mid(i, end - i));
+            i = end;
+            continue;
+        }
+        if (style.slashLine && c == '/' && i + 1 < n && code.at(i + 1) == '/') {
+            const int end = lineEnd(i);
+            appendSpan(commentColor, code.mid(i, end - i));
+            i = end;
+            continue;
+        }
+
+        if (c == '"' || c == '\'') {
+            const QString triple = QString(c).repeated(3);
+            if (style.tripleQuoted && code.mid(i, 3) == triple) {
+                int end = code.indexOf(triple, i + 3);
+                end = end < 0 ? n : end + 3;
+                appendSpan(stringColor, code.mid(i, end - i));
+                i = end;
+                continue;
+            }
+            int j = i + 1;
+            while (j < n) {
+                const QChar d = code.at(j);
+                if (d == '\\' && j + 1 < n) {
+                    j += 2;
+                    continue;
+                }
+                if (d == c) {
+                    j++;
+                    break;
+                }
+                if (d == '\n') {
+                    break;
+                }
+                j++;
+            }
+            appendSpan(stringColor, code.mid(i, j - i));
+            i = j;
+            continue;
+        }
+        if (style.backtickString && c == '`') {
+            int end = code.indexOf('`', i + 1);
+            end = end < 0 ? n : end + 1;
+            appendSpan(stringColor, code.mid(i, end - i));
+            i = end;
+            continue;
+        }
+
+        if (c.isDigit()) {
+            int j = i;
+            if (c == '0' && i + 1 < n && (code.at(i + 1) == 'x' || code.at(i + 1) == 'X')) {
+                j = i + 2;
+                while (j < n) {
+                    const QChar lower = code.at(j).toLower();
+                    if (!code.at(j).isDigit() && !(lower >= QLatin1Char('a') && lower <= QLatin1Char('f'))) {
+                        break;
+                    }
+                    j++;
+                }
+            } else {
+                while (j < n) {
+                    const QChar d = code.at(j);
+                    const bool expSign = (d == '+' || d == '-') && j > i
+                                         && (code.at(j - 1) == 'e' || code.at(j - 1) == 'E');
+                    if (!d.isDigit() && d != '.' && d != '_' && d != 'e' && d != 'E' && !expSign) {
+                        break;
+                    }
+                    j++;
+                }
+            }
+            appendSpan(numberColor, code.mid(i, j - i));
+            i = j;
+            continue;
+        }
+
+        if (c.isLetter() || c == '_') {
+            int j = i + 1;
+            while (j < n && (code.at(j).isLetterOrNumber() || code.at(j) == '_')) {
+                j++;
+            }
+            const QString word = code.mid(i, j - i);
+            if (keywords.contains(word) || keywords.contains(word.toLower())) {
+                appendSpan(kwColor, word);
+            } else {
+                int k = j;
+                while (k < n && code.at(k).isSpace() && code.at(k) != '\n') {
+                    k++;
+                }
+                if (k < n && code.at(k) == '(') {
+                    appendSpan(funcColor, word);
+                } else {
+                    appendEscaped(word);
+                }
+            }
+            i = j;
+            continue;
+        }
+
+        appendEscaped(QString(c));
+        i++;
+    }
+    return out;
+}
+
 } // namespace
 
 QString Markdown::toHtml(const QString & md) {
@@ -185,7 +478,7 @@ QString Markdown::toHtml(const QString & md) {
                        "font-size:14px;font-weight:500;padding:12px 14px;margin:0;"
                        "border-radius:%4;\">%5</pre></div>")
                        .arg(labelBar, Theme::css(t.codeBg), Theme::css(t.codeText),
-                            preRadius, escape(code));
+                            preRadius, highlightCode(code, lang));
             continue;
         }
 

@@ -45,6 +45,12 @@ struct ThemePalette {
     QColor codeText;
     QColor codeHeaderText;
     QColor codeBorder;
+    // Code syntax highlighting
+    QColor codeKeyword;
+    QColor codeString;
+    QColor codeComment;
+    QColor codeNumber;
+    QColor codeFunction;
     QColor inlineCodeBg;
     QColor inlineCodeText;
     QColor tableHeaderBg;

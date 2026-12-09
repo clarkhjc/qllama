@@ -5,7 +5,7 @@ to the **llama.cpp 0.9.0** C API. Metal accelerated, streaming and fully offline
 
 ## Features
 
-- Streaming Markdown chat: token-by-token output with theme-aware code blocks, tables, quotes and task lists
+- Streaming Markdown chat: token-by-token output with syntax-highlighted code blocks, theme-aware tables, quotes and task lists
 - KV reuse for long chats; automatic omission of older messages when the context fills up, or one-click compression into a summary
 - Message-level edit / regenerate: branch from any user or assistant message and reuse the shared KV prefix instead of recomputing the whole conversation
 - Multimodal image Q&A after loading an mmproj projector (multiple images per message)

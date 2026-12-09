@@ -44,6 +44,11 @@ ThemePalette makeLight() {
     p.codeText         = QColor("#ffffff");
     p.codeHeaderText   = QColor("#c8c8da");
     p.codeBorder       = QColor(255, 255, 255, 26);
+    p.codeKeyword      = QColor("#c792ea");
+    p.codeString       = QColor("#a5d6a7");
+    p.codeComment      = QColor("#7f848e");
+    p.codeNumber       = QColor("#ffb86c");
+    p.codeFunction     = QColor("#82aaff");
     p.inlineCodeBg     = QColor(91, 124, 255, 26);
     p.inlineCodeText   = QColor("#c04a7c");
     p.tableHeaderBg    = QColor("#e9ecf7");
@@ -98,6 +103,11 @@ ThemePalette makeDark() {
     p.codeText         = QColor("#e4e4ee");
     p.codeHeaderText   = QColor("#8a8aa6");
     p.codeBorder       = QColor(255, 255, 255, 22);
+    p.codeKeyword      = QColor("#c792ea");
+    p.codeString       = QColor("#a5d6a7");
+    p.codeComment      = QColor("#6e6e86");
+    p.codeNumber       = QColor("#ffb86c");
+    p.codeFunction     = QColor("#82aaff");
     p.inlineCodeBg     = QColor(143, 168, 255, 36);
     p.inlineCodeText   = QColor("#ff9ec4");
     p.tableHeaderBg    = QColor(255, 255, 255, 23);
@@ -152,6 +162,11 @@ ThemePalette makePink() {
     p.codeText         = QColor("#ffffff");
     p.codeHeaderText   = QColor("#e8c0d4");
     p.codeBorder       = QColor(255, 255, 255, 26);
+    p.codeKeyword      = QColor("#e0aaff");
+    p.codeString       = QColor("#b7e4a1");
+    p.codeComment      = QColor("#a88a9a");
+    p.codeNumber       = QColor("#ffc078");
+    p.codeFunction     = QColor("#ffd166");
     p.inlineCodeBg     = QColor(255, 111, 165, 36);
     p.inlineCodeText   = QColor("#c8447e");
     p.tableHeaderBg    = QColor("#ffe9f2");

@@ -47,6 +47,38 @@ void testMarkdownEscaping() {
           "https links must remain clickable");
 }
 
+void testMarkdownSyntaxHighlighting() {
+    const QString cpp = Markdown::toHtml(QStringLiteral(
+        "```cpp\n"
+        "int main() { // entry\n"
+        "    const char * s = \"hi\";\n"
+        "    return 0;\n"
+        "}\n"
+        "```"));
+    check(cpp.contains(QStringLiteral("<span style=\"color:")),
+          "cpp code block must contain highlighted spans");
+    check(cpp.contains(QStringLiteral("int")) && cpp.contains(QStringLiteral("main")),
+          "keywords and function names must be preserved");
+    check(cpp.contains(QStringLiteral("&quot;hi&quot;")),
+          "string contents must be escaped inside the highlight span");
+    check(!cpp.contains(QStringLiteral("<script>")), "code must not inject raw HTML");
+
+    const QString python = Markdown::toHtml(QStringLiteral(
+        "```python\n"
+        "def f(x):\n"
+        "    return 1  # note\n"
+        "```"));
+    check(python.contains(QStringLiteral("def")) && python.contains(QStringLiteral("return")),
+          "python keywords must be rendered");
+    check(python.contains(QStringLiteral("# note")), "python comments must be preserved");
+
+    const QString plain = Markdown::toHtml(QStringLiteral("```\n<b>raw</b>\n```"));
+    check(plain.contains(QStringLiteral("&lt;b&gt;")), "plain code block must still be escaped");
+
+    const QString unknown = Markdown::toHtml(QStringLiteral("```unknownlang\nfoo\n```"));
+    check(unknown.contains(QStringLiteral("foo")), "unknown language must still render its code");
+}
+
 void testAtomicDownloadReplacement() {
     // Regression: downloads must write to a temp file first and must not damage an existing old model on failure/mirror switch;
     // the target is replaced atomically only after a complete write. This directly verifies QSaveFile's cancel and retry behavior.
@@ -278,6 +310,7 @@ int main(int argc, char ** argv) {
 
     testMarkdownPipeFallback();
     testMarkdownEscaping();
+    testMarkdownSyntaxHighlighting();
     testAtomicDownloadReplacement();
     testSessionRoundTrip();
     testSessionRemove();
