@@ -115,13 +115,13 @@
             </sizepolicy>
            </property>
            <property name="toolTip">
-            <string>上下文长度（token）。本机 8GB 内存实测最大稳定值 16384，超过会 Metal 显存不足；加载模型后需重新加载才生效</string>
+            <string>上下文长度（token）。较大的值会占用更多内存；加载模型后需重新加载才生效</string>
            </property>
            <property name="minimum">
             <number>512</number>
            </property>
            <property name="maximum">
-            <number>16384</number>
+            <number>2147483647</number>
            </property>
            <property name="singleStep">
             <number>512</number>

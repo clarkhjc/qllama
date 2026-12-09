@@ -136,7 +136,7 @@ const QHash<QString, QString> & zhToEn() {
         {QStringLiteral("系统提示词"), QStringLiteral("System Prompt")},
         {QStringLiteral("可选，例如：你是一个乐于助人的助手，请用中文回答"), QStringLiteral("Optional, e.g. You are a helpful assistant. Reply in English.")},
         {QStringLiteral("越高越发散，0 = 确定性输出"), QStringLiteral("Higher = more diverse; 0 = deterministic")},
-        {QStringLiteral("上下文长度（token）。本机 8GB 内存实测最大稳定值 16384，超过会 Metal 显存不足；加载模型后需重新加载才生效"), QStringLiteral("Context length in tokens. On an 8 GB machine 16384 is the stable maximum; larger values exhaust Metal memory. Takes effect on model reload.")},
+        {QStringLiteral("上下文长度（token）。较大的值会占用更多内存；加载模型后需重新加载才生效"), QStringLiteral("Context length in tokens. Larger values use more memory. Takes effect on model reload.")},
         {QStringLiteral("单次回复最多生成的 token 数"), QStringLiteral("Maximum tokens generated per reply")},
         {QStringLiteral("多模态"), QStringLiteral("Multimodal")},
         {QStringLiteral("投影模型"), QStringLiteral("Projector")},

@@ -439,9 +439,9 @@ QHeaderView::section {
 
 /* -- Tooltips -- */
 QToolTip {
-    background: #2a2c3e;
-    color: #f2f2f7;
-    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: #ffffff;
+    color: #33334a;
+    border: 1px solid #d8dbe8;
     border-radius: 7px;
     padding: 5px 9px;
 }
