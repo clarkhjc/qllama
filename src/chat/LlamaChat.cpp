@@ -310,7 +310,9 @@ bool LlamaChat::chat(const std::vector<ChatMessage> & history,
 
     // 1. Validate images and render the prompt; when the context is exceeded, trim the oldest
     //    messages by turn (automatic sliding window). Always keep the system prompt and the last
-    //    message; after trimming, the KV prefix no longer matches, so a full recompute runs automatically.
+    //    message. Trimming shortens the rendered prompt, but the token-level prefix check in
+    //    decodeTextPrompt() still reuses the shared KV prefix (usually the system prompt) and only
+    //    re-decodes the tokens after the first divergence.
     std::vector<ChatMessage> effective;
     if (!prepareHistory(history, effective, result, err)) {
         return false;
@@ -510,36 +512,48 @@ bool LlamaChat::planPrompt(const std::vector<ChatMessage> & effective,
                            PromptPlan & plan,
                            std::string & err) const {
     plan.prompt = prompt;
+    const bool debugPlan = getenv("QLLAMA_DEBUG_PROMPT") != nullptr;
 
-    // Incremental reuse for long conversations:
-    // the text prefix is used to quickly determine newly added messages; the text-only path then performs an exact prefix
-    // comparison using actual token IDs. A text mismatch (e.g., edited system prompt, cleared conversation) triggers a full
-    // recompute; on tokenization divergence, keep only the common prefix, avoiding discarding all reusable KV just because the
-    // model chose a non-canonical tokenization.
-    plan.reuse = !m_kvHasMedia
-                 && !m_decodedText.empty()
-                 && prompt.size() >= m_decodedText.size()
-                 && prompt.compare(0, m_decodedText.size(), m_decodedText) == 0;
-    plan.suffix = plan.reuse ? prompt.substr(m_decodedText.size()) : prompt;
-
-    if (getenv("QLLAMA_DEBUG_PROMPT") && !m_kvHasMedia && !plan.reuse && !m_decodedText.empty()) {
-        size_t i = 0;
-        const size_t n = std::min(m_decodedText.size(), prompt.size());
-        while (i < n && m_decodedText[i] == prompt[i]) {
-            i++;
+    // Incremental reuse for long conversations and message-level branching:
+    // The text prefix is only used to locate the likely divergence point and to isolate newly added
+    // media markers; decodeTextPrompt() performs the authoritative comparison on actual token IDs.
+    // Reuse is attempted whenever the KV holds text tokens, even when the new prompt is shorter or
+    // diverges in the middle. This covers "regenerate" (the new prompt is a prefix of the cached
+    // text) and "edit an earlier message" (the shared prefix ends inside the edited turn), both of
+    // which reuse the common KV prefix instead of recomputing the whole conversation.
+    size_t commonText = 0;
+    if (!m_kvHasMedia && !m_decodedText.empty()) {
+        const size_t limit = std::min(prompt.size(), m_decodedText.size());
+        while (commonText < limit && prompt[commonText] == m_decodedText[commonText]) {
+            commonText++;
         }
-        const size_t from = i > 24 ? i - 24 : 0;
-        fprintf(stderr, "[KV reuse mismatch @ %zu/%zu] decoded: ...%s...\n", i, m_decodedText.size(),
-                m_decodedText.substr(from, 48).c_str());
-        fprintf(stderr, "[KV reuse mismatch @ %zu/%zu] new prompt: ...%s...\n", i, prompt.size(),
-                prompt.substr(from, 48).c_str());
     }
+    // The KV length and the recorded token IDs must agree before a prefix can be trusted. A
+    // mismatch (for example after an interrupted decode) disables reuse so the next turn clears
+    // the cache and recomputes in full instead of resuming at the wrong position.
+    plan.reuse = !m_kvHasMedia && m_kvSize > 0
+                 && m_decodedTokens.size() == m_kvSize
+                 && commonText > 0;
+
+    // Logged once at the final decision point, after media handling may have overridden reuse.
+    auto logPlan = [&](const char * reason) {
+        if (debugPlan) {
+            fprintf(stderr, "[KV plan] reuse=%d commonText=%zu prompt=%zu cached=%zu media=%zu%s\n",
+                    plan.reuse ? 1 : 0, commonText, prompt.size(), m_decodedText.size(),
+                    plan.mediaCount, reason);
+        }
+    };
+
+    // The suffix is only meaningful for counting media markers; the text-only path re-tokenizes the
+    // full prompt and computes the exact token prefix itself.
+    plan.suffix = plan.reuse ? prompt.substr(commonText) : prompt;
 
     // Multimodal detection: a prompt containing images cannot fully describe image embeddings with text token IDs,
     // so always recompute in full and collect all images in history order.
     const std::string marker = mtmd_default_marker();
     plan.mediaCount = countOccurrences(plan.suffix, marker);
     if (plan.mediaCount == 0) {
+        logPlan(m_kvHasMedia ? " (media in KV: full recompute)" : "");
         return true;
     }
     if (!m_mtmd) {
@@ -559,6 +573,7 @@ bool LlamaChat::planPrompt(const std::vector<ChatMessage> & effective,
         err = "图片数量与消息中的媒体标记数量不匹配";
         return false;
     }
+    logPlan(" (media in prompt: full recompute)");
     return true;
 }
 
@@ -685,6 +700,16 @@ bool LlamaChat::decodeTextPrompt(const PromptPlan & plan,
                && m_decodedTokens[commonTokens] == promptTokens[commonTokens]) {
             commonTokens++;
         }
+
+        // The new prompt may be a prefix of the cached sequence: regenerating a reply or editing
+        // the tail of the conversation produces exactly this shape. All prompt tokens would then
+        // already be in the KV, but the logits buffer belongs to the last generated token, not to
+        // the prompt. Keep the final prompt token out of the KV and decode it again so sampling
+        // starts from fresh logits.
+        if (commonTokens == promptTokens.size() && commonTokens > 0) {
+            commonTokens--;
+        }
+
         if (commonTokens < m_decodedTokens.size()) {
             const bool trimmed = commonTokens > 0
                 && commonTokens <= m_kvSize
@@ -696,8 +721,9 @@ bool LlamaChat::decodeTextPrompt(const PromptPlan & plan,
                 commonTokens = 0;
             }
         }
-        if (getenv("QLLAMA_DEBUG_PROMPT") && commonTokens < decodedBefore) {
-            fprintf(stderr, "[KV partial reuse] kept %zu tokens, truncated KV after the divergence\n", commonTokens);
+        if (getenv("QLLAMA_DEBUG_PROMPT")) {
+            fprintf(stderr, "[KV decode] commonTokens=%zu promptTokens=%zu cachedTokens=%zu reuse=%d\n",
+                    commonTokens, promptTokens.size(), decodedBefore, commonTokens > 0 ? 1 : 0);
         }
     }
     if (commonTokens == 0) {
@@ -715,7 +741,7 @@ bool LlamaChat::decodeTextPrompt(const PromptPlan & plan,
     if (!reuse) {
         resetKv();
     }
-    // The start position must be read after clearing the KV (trimming/clearing the conversation triggers a full recompute)
+    // Read the start position after any trim or clear: rejected reuse resets the KV to zero here.
     const int32_t startPos = (int32_t) m_kvSize;
 
     const int32_t nPrompt = (int32_t) tokens.size();
@@ -730,6 +756,11 @@ bool LlamaChat::decodeTextPrompt(const PromptPlan & plan,
             batch.logits  [i]    = false;
         }
         batch.logits[chunk - 1] = true; // Only the logits of the last prompt token are needed for sampling
+        // Record the token IDs before decoding and advance the KV length only after a successful
+        // decode. If the insertion throws, neither the KV nor the bookkeeping has changed; if the
+        // decode fails, resetKv() clears both. This keeps m_decodedTokens and m_kvSize in step.
+        m_decodedTokens.insert(m_decodedTokens.end(),
+                               tokens.begin() + pos, tokens.begin() + pos + chunk);
         const int32_t code = llama_decode(m_ctx, batch);
         if (code != 0) {
             resetKv(); // KV state is unreliable after a failure; reset it
@@ -739,7 +770,6 @@ bool LlamaChat::decodeTextPrompt(const PromptPlan & plan,
         m_kvSize += (size_t) chunk;
     }
     m_decodedText = plan.prompt;
-    m_decodedTokens.insert(m_decodedTokens.end(), tokens.begin(), tokens.end());
     decodedTokens = nPrompt;
     return true;
 }
@@ -818,6 +848,9 @@ bool LlamaChat::generateReply(const ChatOptions & opts,
             err = decodeError(code);
             return false;
         }
+        // m_kvSize tracks the token that llama_decode() has just committed. m_decodedTokens is
+        // appended after it; if the allocation fails, the two values diverge and the reuse check
+        // in planPrompt() forces a full recompute instead of resuming from the wrong position.
         m_kvSize++;
         m_decodedTokens.push_back(tok);
         if (isEog) {
@@ -841,7 +874,8 @@ void LlamaChat::alignStateText(const std::vector<ChatMessage> & effective,
     // rebuild the state text with the renderer itself -- append an empty user placeholder to the end of the full history (including this turn's reply),
     // so the last assistant message renders as a "history message" (without a thinking block or generation prompt),
     // then subtract the empty user placeholder part. The next turn's full rendering necessarily has this text as its prefix.
-    // token-level comparison truncates the KV at tokenization divergence; when text alignment fails, the next turn recomputes in full automatically.
+    // token-level comparison truncates the KV at tokenization divergence; when text alignment fails,
+    // the next turn falls back to that token check and only keeps the prefix that really matches.
     std::string stateRender;
     std::string tmpErr;
     std::vector<ChatMessage> stateHistory = effective;

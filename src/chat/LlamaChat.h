@@ -103,7 +103,7 @@ private:
     // A rendered prompt plus the information needed to decode it incrementally
     struct PromptPlan {
         std::string prompt;                  // Full prompt rendered from the (possibly trimmed) history
-        std::string suffix;                  // Part of the prompt that is not yet in the KV cache
+        std::string suffix;                  // Prompt text after the common text prefix; used to count new media markers
         std::vector<std::string> mediaPaths; // Images in history order (multimodal prompts only)
         size_t mediaCount = 0;               // Number of <__media__> markers in the prompt
         bool reuse = false;                  // Whether the existing KV prefix can be reused
@@ -126,7 +126,7 @@ private:
                                  int32_t & omittedMessages,
                                  std::string & err) const;
 
-    // Decide between KV reuse and a full recompute, and collect images for multimodal prompts
+    // Choose the KV reuse strategy and collect images for multimodal prompts
     bool planPrompt(const std::vector<ChatMessage> & effective,
                     const std::string & prompt,
                     PromptPlan & plan,
@@ -172,7 +172,8 @@ private:
     uint32_t                   m_nCtx   = 0;   // llama_n_ctx() (context capacity)
 
     // Incremental reuse for long conversations: state text = rendering of the full history (including the last reply,
-    // with the assistant rendered as a history message) -- the next full rendering always has it as a text prefix;
+    // with the assistant rendered as a history message) -- a normal follow-up has it as a text prefix, while branches
+    // may diverge mid-text; decodeTextPrompt() compares actual token IDs before reusing anything.
     // m_kvSize records the actual KV length (including special tokens invisible in text and image embeddings) and locates the resume-decode position
     std::string m_decodedText;
     std::vector<llama_token> m_decodedTokens; // Token sequence actually written to the KV by the text-only path

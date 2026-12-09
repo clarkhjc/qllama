@@ -11,6 +11,7 @@
 
 class QCloseEvent;
 class QShowEvent;
+class QUrl;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -60,6 +61,7 @@ private slots:
     void onTokenReady(const QString & piece);
     void onGenerationFinished(const QString & text, const ChatResult & result);
     void onGenerationFailed(const QString & err);
+    void onChatAnchorClicked(const QUrl & url); // Handles "edit" / "regenerate" links embedded in message headers
     void onCompressionFinished(const QString & summary);
     void onCompressionFailed(const QString & err);
     void onCompressionCancelled();
@@ -81,10 +83,18 @@ private:
     void updateActionStates();    // Refresh all action buttons uniformly from model/generation/compression state
     void updateSendButton();      // Refresh the send button uniformly from model/generation/compression/input/image state
     void appendUserMessage(const QString & text, const QStringList & imagePaths,
-                           qint64 timestampMs = 0);
+                           qint64 timestampMs = 0, int messageIndex = -1);
     void appendChatHtml(const QString & html); // Append chat HTML in a fresh left-aligned block
     void appendAssistantHeader();
-    void finishAssistantHeader(); // Remove the "generating" marker and fix the body start position
+    void finishAssistantHeader(const QString & actionUrl = QString()); // Remove the "generating" marker and fix the body start position
+    QVector<ChatMessage> buildRequestHistory() const;  // System prompt + summary + visible history, ready for the worker
+    void startGeneration(const QVector<ChatMessage> & history); // Append the streaming header, save, and enqueue generation
+    bool canModifyHistory() const;                     // Message actions require an idle, loaded model
+    QString messageActionUrl(const QString & action, int index) const; // Link with a message identity token
+    void regenerateAssistant(int messageIndex);        // Drop this reply and everything after it, then regenerate
+    void editUserMessage(int messageIndex);            // Ask for new text, then apply the edit
+    void applyUserMessageEdit(int messageIndex, const QString & text); // Branch from an edited user message
+    bool restoreBranchBackup(bool & saveSucceeded);    // Undo a failed/empty branch; false when no snapshot is active
     void refreshImageStrip();
     void refreshIcons();          // Reset toolbar icons for the current theme
     void rebuildChatView();       // Rebuild the chat history with the new palette after a theme switch
@@ -154,6 +164,11 @@ private:
 
     // State
     QVector<ChatMessage> m_history;
+    // Snapshot taken before a regenerate/edit truncates the history. If the worker rejects the
+    // new request, onGenerationFailed() restores it so the old reply is not lost permanently.
+    QVector<ChatMessage> m_branchBackup;
+    QString              m_branchBackupTitle;
+    bool                 m_branchBackupActive = false;
     QStringList          m_attachedImages; // Images to send with the next message
     bool m_generating  = false;
     ModelState m_modelState = ModelState::Idle;

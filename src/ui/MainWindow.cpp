@@ -7,11 +7,14 @@
 
 #include <QAction>
 #include <QBuffer>
+#include <QByteArrayView>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDebug>
+#include <QDesktopServices>
 #include <QDir>
 #include <QDirIterator>
 #include <QDoubleSpinBox>
@@ -31,6 +34,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -42,11 +46,15 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QStyle>
+#include <QTextBlock>
 #include <QTextBrowser>
 #include <QTextCursor>
 #include <QTextEdit>
+#include <QTextFragment>
 #include <QThread>
 #include <QTimer>
+#include <QUrl>
+#include <QUrlQuery>
 #include <QUuid>
 
 #include <algorithm>
@@ -127,23 +135,96 @@ static QString messageTimeText(qint64 timestampMs) {
     return QDateTime::fromMSecsSinceEpoch(ms).toLocalTime().toString(QStringLiteral("HH:mm"));
 }
 
-// Assistant message header (with/without the "generating" status marker)
-static QString assistantHeaderHtml(bool generating, qint64 timestampMs = 0) {
+// Stable identity of a message's action target at link creation time. Message actions carry this
+// token so a click on a stale document (for example while a compression rebuild replaces the chat)
+// is rejected instead of being applied to whichever message now occupies the same index.
+static QString messageLinkToken(const ChatMessage & message) {
+    QCryptographicHash hash(QCryptographicHash::Sha1);
+    const QByteArrayView separator("\x1f", 1);
+    hash.addData(QByteArrayView(message.role.data(), (qsizetype) message.role.size()));
+    hash.addData(separator);
+    hash.addData(QByteArrayView(message.content.data(), (qsizetype) message.content.size()));
+    hash.addData(separator);
+    const qint64 timestamp = message.timestampMs;
+    hash.addData(QByteArrayView(reinterpret_cast<const char *>(&timestamp), sizeof(timestamp)));
+    for (const std::string & path : message.imagePaths) {
+        hash.addData(separator);
+        hash.addData(QByteArrayView(path.data(), (qsizetype) path.size()));
+    }
+    return QString::fromLatin1(hash.result().toHex().left(12));
+}
+
+// Click the first fragment whose anchor matches href with real mouse events. The debug self-test
+// uses this to exercise QTextBrowser's link pipeline (openLinks/openExternalLinks) instead of
+// calling the slot directly, so a navigation regression cannot hide. The fragment is first located
+// through the document, so links below the fold are scrolled into view before the click.
+static bool clickChatAnchor(QTextBrowser * view, const QString & href) {
+    if (!view || href.isEmpty()) {
+        return false;
+    }
+    QTextDocument * doc = view->document();
+    bool found = false;
+    for (QTextBlock block = doc->begin(); block.isValid() && !found; block = block.next()) {
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fragment = it.fragment();
+            if (!fragment.isValid() || fragment.charFormat().anchorHref() != href) {
+                continue;
+            }
+            QTextCursor cur(doc);
+            cur.setPosition(fragment.position() + std::max(0, fragment.length() - 1));
+            view->setTextCursor(cur); // Also scrolls the link into view
+            view->ensureCursorVisible();
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    // anchorAt() is the same hit test QTextBrowser uses for a real click; scan the visible
+    // viewport for the fragment that was just scrolled into view.
+    for (int y = 0; y < view->viewport()->height(); y += 2) {
+        for (int x = 0; x < view->viewport()->width(); x += 2) {
+            const QPoint pos(x, y);
+            if (view->anchorAt(pos) != href) {
+                continue;
+            }
+            const QPoint global = view->viewport()->mapToGlobal(pos);
+            QMouseEvent press(QEvent::MouseButtonPress, QPointF(pos), QPointF(global),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent release(QEvent::MouseButtonRelease, QPointF(pos), QPointF(global),
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(view->viewport(), &press);
+            QCoreApplication::sendEvent(view->viewport(), &release);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Assistant message header (with/without the "generating" status marker).
+// A non-empty actionUrl adds the "regenerate" link; the live streaming header passes an empty URL.
+static QString assistantHeaderHtml(bool generating, qint64 timestampMs = 0,
+                                   const QString & actionUrl = {}) {
     const ThemePalette & t = Theme::palette();
     const QString avatar = avatarDataUri(":/assets/icons/zap-white.svg",
                                          t.avatarAssistant1, t.avatarAssistant2, 128);
     const QString timeStr = messageTimeText(timestampMs);
+    const QString action = (!generating && !actionUrl.isEmpty())
+        ? QStringLiteral(" <a href=\"%1\" style=\"color:%2;text-decoration:none;font-size:11px;margin-left:4px;\">%3</a>")
+              .arg(actionUrl, Theme::css(t.link), I18n::t("重新生成"))
+        : QString();
     return QStringLiteral(
         "<div style=\"margin:14px 0 6px 0;\">"
         "<img src=\"%1\" width=\"26\" height=\"26\" style=\"vertical-align:middle;margin-right:8px;\">"
-        "<b style=\"color:%2;\">%6</b>"
+        "<b style=\"color:%2;\">%6</b>&nbsp;"
         "<span style=\"color:%3;font-size:11px;margin-left:8px;\">%4</span>"
-        "%5</div>")
+        "%5%7</div>")
         .arg(avatar, Theme::css(t.assistantName), Theme::css(t.textMuted), timeStr,
              generating ? QStringLiteral("<span style=\"color:%1;margin-left:8px;\">%2</span>")
                               .arg(Theme::css(t.textSecondary), I18n::t("正在生成…"))
                         : QString(),
-             I18n::t("助手"));
+             I18n::t("助手"), action);
 }
 
 // Assistant message bubble (Markdown HTML wrapper): left-aligned, hugging the content width.
@@ -215,6 +296,13 @@ MainWindow::MainWindow(bool selfTest, const QString & selfTestPrompt, const QStr
     // Transparent scroll areas so the window background shows through
     ui.chatView->viewport()->setAutoFillBackground(false);
     ui.input->viewport()->setAutoFillBackground(false);
+    // Message headers carry qllama:// links for edit/regenerate. Handle them ourselves so normal
+    // external links still open in the browser instead of being treated as message actions.
+    // openLinks must be off too: otherwise QTextBrowser navigates to the anchor right after
+    // emitting anchorClicked, replacing (and clearing) the whole chat document.
+    ui.chatView->setOpenExternalLinks(false);
+    ui.chatView->setOpenLinks(false);
+    connect(ui.chatView, &QTextBrowser::anchorClicked, this, &MainWindow::onChatAnchorClicked);
 
     // —— Button icons (Feather icons, tinted for the current theme, see Theme::icon) ——
     refreshIcons();
@@ -373,6 +461,18 @@ MainWindow::MainWindow(bool selfTest, const QString & selfTestPrompt, const QStr
 
 // —— Model path prefill ——
 void MainWindow::prefillModelPath() {
+    // Debug: QLLAMA_TEST_MODEL lets the self-test use a small model without touching the user's
+    // saved model path. It is ignored in normal runs so a developer environment variable cannot
+    // silently override the user's actual model selection.
+    if (m_selfTest) {
+        if (const QByteArray testModel = qgetenv("QLLAMA_TEST_MODEL");
+            !testModel.trimmed().isEmpty() && QFileInfo::exists(QString::fromUtf8(testModel))) {
+            ui.modelPath->setText(QString::fromUtf8(testModel));
+            prefillMmprojForModel();
+            return;
+        }
+    }
+
     // Prefer restoring the last used model; self-test mode always uses the candidate list so user state cannot interfere.
     const QString savedPath = QSettings().value("model/lastPath").toString();
     if (!m_selfTest && !savedPath.isEmpty() && QFileInfo::exists(savedPath)) {
@@ -592,7 +692,28 @@ void MainWindow::onSend() {
         content = QStringLiteral("<__media__>") + content;
     }
 
-    // Assemble the full history: system prompt + conversation history + this turn's question
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    ChatMessage userMsg{"user", content.toStdString()};
+    userMsg.timestampMs = nowMs;
+    for (const QString & p : m_attachedImages) {
+        userMsg.imagePaths.push_back(p.toStdString());
+    }
+
+    m_history.append(userMsg);
+    appendUserMessage(text, m_attachedImages, nowMs, m_history.size() - 1);
+    m_attachedImages.clear();
+    refreshImageStrip();
+    ui.input->clear();
+
+    // Session: auto-title on the first message and persist immediately (so a crash cannot lose this question).
+    // startGeneration() appends the streaming header, saves, and enqueues the request.
+    autoTitleCurrentSession();
+    startGeneration(buildRequestHistory());
+}
+
+// Build the request payload: optional system prompt + context summary, then the visible history.
+// The worker receives a copy, so the UI can keep editing m_history while the request is queued.
+QVector<ChatMessage> MainWindow::buildRequestHistory() const {
     QVector<ChatMessage> msgs;
     QString systemPrompt = m_config.systemPrompt;
     if (!m_contextSummary.isEmpty()) {
@@ -609,28 +730,22 @@ void MainWindow::onSend() {
     for (const ChatMessage & m : m_history) {
         msgs.append(m);
     }
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-    ChatMessage userMsg{"user", content.toStdString()};
-    userMsg.timestampMs = nowMs;
-    for (const QString & p : m_attachedImages) {
-        userMsg.imagePaths.push_back(p.toStdString());
-    }
-    msgs.append(userMsg);
+    return msgs;
+}
 
-    m_history.append(userMsg);
-    appendUserMessage(text, m_attachedImages, nowMs);
-    m_attachedImages.clear();
-    refreshImageStrip();
+// Start one streaming turn on the current chat view: add the assistant header, mark the session
+// dirty and persist it before the request is queued (a crash must not lose the latest edit).
+void MainWindow::startGeneration(const QVector<ChatMessage> & history) {
     appendAssistantHeader(); // Records the assistant body start internally (streamed raw text, replaced with Markdown on completion)
-    ui.input->clear();
     setGenerating(true);
     statusBar()->showMessage(I18n::t("生成中……"));
     scrollChatToBottom(); // Bring the user message and the "generating" marker into view immediately
 
-    // Session: auto-title on the first message and persist immediately (so a crash cannot lose this question)
-    autoTitleCurrentSession();
     m_sessionDirty = true;
-    if (!saveCurrentSession(false)) {
+    // Branch requests keep the pre-branch conversation on disk as a rollback point until the reply
+    // arrives. If the process crashes or the worker rejects the request, the old reply is still
+    // recoverable; the success path saves the new history in onGenerationFinished().
+    if (!m_branchBackupActive && !saveCurrentSession(false)) {
         QMessageBox::warning(
             this, I18n::t("会话保存失败"),
             I18n::t("本轮对话可以继续，但当前内容可能无法保存。\n"
@@ -638,7 +753,239 @@ void MainWindow::onSend() {
     }
 
     m_worker->resetStop(); // Executed in the same order as task enqueueing, so the previous round's stop flag cannot swallow this generation
-    emit generateRequested(msgs, m_config.chat);
+    emit generateRequested(history, m_config.chat);
+}
+
+bool MainWindow::canModifyHistory() const {
+    return isModelLoaded() && !m_generating && !m_compressing && !isModelBusy();
+}
+
+// Action URL for a message in the current history. The token lets the click handler verify that
+// the message at this index is still the one that was rendered when the link was created.
+QString MainWindow::messageActionUrl(const QString & action, int index) const {
+    if (index < 0 || index >= m_history.size()) {
+        return {};
+    }
+    return QStringLiteral("qllama://%1/%2?h=%3")
+        .arg(action)
+        .arg(index)
+        .arg(messageLinkToken(m_history[index]));
+}
+
+// Restores the history snapshot taken before a branch truncated the conversation. Returns false
+// when no snapshot was active; saveSucceeded reports whether the restored state reached disk.
+bool MainWindow::restoreBranchBackup(bool & saveSucceeded) {
+    saveSucceeded = false;
+    if (!m_branchBackupActive) {
+        return false;
+    }
+    m_history = m_branchBackup;
+    m_sessionTitle = m_branchBackupTitle;
+    m_branchBackup.clear();
+    m_branchBackupTitle.clear();
+    m_branchBackupActive = false;
+    resetStreamingAnchors();
+    rebuildChatView();
+    m_sessionDirty = true;
+    saveSucceeded = saveCurrentSession(false);
+    return true;
+}
+
+// Message-level branch: remove the selected assistant reply and everything after it, then ask the
+// model again. The KV cache still holds the prefix up to the user message, so the next prompt only
+// re-decodes the final generation-prompt token instead of the whole conversation.
+void MainWindow::regenerateAssistant(int messageIndex) {
+    if (!canModifyHistory()) {
+        statusBar()->showMessage(m_generating ? I18n::t("生成中，暂时无法修改对话")
+                                              : I18n::t("请先加载模型并等待当前任务结束"),
+                                 5000);
+        return;
+    }
+    if (messageIndex < 0 || messageIndex >= m_history.size()
+        || m_history[messageIndex].role != "assistant" || messageIndex == 0) {
+        return;
+    }
+    // The prompt ends with the preceding user message: if it carries images, regeneration needs mmproj.
+    const ChatMessage & prev = m_history[messageIndex - 1];
+    if (prev.role == "user" && !prev.imagePaths.empty()) {
+        if (!m_modelHasVision) {
+            QMessageBox::warning(
+                this, I18n::t("无法重新生成"),
+                I18n::t("当前模型未加载 mmproj 投影模型，无法处理图片。\n请选择投影模型后重新加载。"));
+            return;
+        }
+        // That user message becomes the last message of the request, so the worker treats a
+        // missing image as an error. Validate before dropping the reply instead of failing afterwards.
+        for (const std::string & path : prev.imagePaths) {
+            if (!QFileInfo::exists(QString::fromStdString(path))) {
+                QMessageBox::warning(
+                    this, I18n::t("无法重新生成"),
+                    I18n::t("这条消息引用的图片已不存在：\n%1\n请先编辑该消息并移除失效的图片。")
+                        .arg(QString::fromStdString(path)));
+                return;
+            }
+        }
+    }
+
+    const int trailing = m_history.size() - messageIndex - 1;
+    if (trailing > 0
+        && QMessageBox::question(
+               this, I18n::t("重新生成"),
+               I18n::t("重新生成这条回复会删除它之后的 %1 条消息。是否继续？").arg(trailing),
+               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        return;
+    }
+
+    // Keep a snapshot so a rejected/failed request can restore the conversation instead of
+    // permanently losing the old reply (and the turns that followed it).
+    m_branchBackup = m_history;
+    m_branchBackupTitle = m_sessionTitle;
+    m_branchBackupActive = true;
+
+    m_history.resize(messageIndex); // Drop the old reply and the turns that depended on it
+    resetStreamingAnchors();
+    rebuildChatView();
+    m_sessionDirty = true;
+    startGeneration(buildRequestHistory());
+}
+
+// Message-level edit: ask for new text, then branch from the edited message.
+void MainWindow::editUserMessage(int messageIndex) {
+    if (!canModifyHistory()) {
+        statusBar()->showMessage(m_generating ? I18n::t("生成中，暂时无法修改对话")
+                                              : I18n::t("请先加载模型并等待当前任务结束"),
+                                 5000);
+        return;
+    }
+    if (messageIndex < 0 || messageIndex >= m_history.size()
+        || m_history[messageIndex].role != "user") {
+        return;
+    }
+
+    const int following = m_history.size() - messageIndex - 1;
+    if (following > 0
+        && QMessageBox::question(
+               this, I18n::t("编辑消息"),
+               I18n::t("编辑这条消息会删除它之后的 %1 条消息，并从这条消息重新生成。是否继续？")
+                   .arg(following),
+               QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        return;
+    }
+
+    QString content = QString::fromStdString(m_history[messageIndex].content);
+    content.remove(QStringLiteral("<__media__>")); // Markers are display-invisible; rebuild them from imagePaths
+    bool ok = false;
+    const QString edited = QInputDialog::getMultiLineText(
+        this, I18n::t("编辑消息"), I18n::t("修改后将从这条消息重新生成，后续回复会被替换。"),
+        content.trimmed(), &ok);
+    if (!ok) {
+        return;
+    }
+    applyUserMessageEdit(messageIndex, edited);
+}
+
+// Apply an edited user message: drop it and everything after it, preserve still-valid images,
+// rebuild the view and regenerate. The KV cache can reuse everything before the edited text.
+void MainWindow::applyUserMessageEdit(int messageIndex, const QString & text) {
+    if (!canModifyHistory() || messageIndex < 0 || messageIndex >= m_history.size()
+        || m_history[messageIndex].role != "user") {
+        return;
+    }
+
+    const ChatMessage original = m_history[messageIndex];
+    // Drop images that were moved/deleted: the edited message becomes the last message of the
+    // request, and a missing "current" image would make every subsequent generation fail.
+    std::vector<std::string> keptImages;
+    int missingImages = 0;
+    for (const std::string & path : original.imagePaths) {
+        if (QFileInfo::exists(QString::fromStdString(path))) {
+            keptImages.push_back(path);
+        } else {
+            missingImages++;
+        }
+    }
+
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty() && keptImages.empty()) {
+        QMessageBox::warning(this, I18n::t("编辑消息"), I18n::t("消息内容不能为空。"));
+        return;
+    }
+    if (!keptImages.empty() && !m_modelHasVision) {
+        QMessageBox::warning(
+            this, I18n::t("无法发送图片"),
+            I18n::t("当前模型未加载 mmproj 投影模型，无法处理图片。\n请选择投影模型后重新加载。"));
+        return;
+    }
+    if (missingImages > 0) {
+        QMessageBox::warning(this, I18n::t("编辑消息"),
+                             I18n::t("%1 张图片已不存在，将被忽略。").arg(missingImages));
+    }
+
+    QString newContent = trimmed;
+    for (size_t i = 0; i < keptImages.size(); i++) {
+        newContent.prepend(QStringLiteral("<__media__>"));
+    }
+
+    // Keep a snapshot so a rejected/failed request can restore the original message and everything
+    // after it instead of permanently losing the old branch.
+    m_branchBackup = m_history;
+    m_branchBackupTitle = m_sessionTitle;
+    m_branchBackupActive = true;
+
+    m_history.resize(messageIndex); // Drop the old version and everything after it
+    ChatMessage editedMsg = original;
+    editedMsg.content = newContent.toStdString();
+    editedMsg.imagePaths = keptImages;
+    if (editedMsg.timestampMs <= 0) {
+        editedMsg.timestampMs = QDateTime::currentMSecsSinceEpoch();
+    }
+    m_history.append(editedMsg);
+    if (messageIndex == 0 && !m_titleManual) {
+        m_sessionTitle.clear(); // The auto title is derived from the first user message
+    }
+
+    resetStreamingAnchors();
+    rebuildChatView();
+    autoTitleCurrentSession();
+    m_sessionDirty = true;
+    startGeneration(buildRequestHistory());
+}
+
+// QTextBrowser anchor handler: qllama://edit/<index>?h=<token> and
+// qllama://regenerate/<index>?h=<token> are message actions; every other link keeps the previous
+// behavior and opens externally.
+void MainWindow::onChatAnchorClicked(const QUrl & url) {
+    if (url.scheme() == QStringLiteral("qllama")) {
+        const QString action = url.host();
+        if (action != QStringLiteral("edit") && action != QStringLiteral("regenerate")) {
+            return;
+        }
+        bool ok = false;
+        const int index = url.path().mid(1).toInt(&ok);
+        const QString token = QUrlQuery(url).queryItemValue(QStringLiteral("h"));
+        // The document may have been rebuilt (compression, theme/language switch, restored branch)
+        // between rendering the link and the click. Only act when the message at this index is the
+        // exact message the link was created for.
+        if (!ok || index < 0 || index >= m_history.size() || token.isEmpty()
+            || token != messageLinkToken(m_history[index])) {
+            statusBar()->showMessage(I18n::t("对话已更新，请重新点击消息操作"), 5000);
+            return;
+        }
+        if (action == QStringLiteral("edit")) {
+            editUserMessage(index);
+        } else {
+            regenerateAssistant(index);
+        }
+        return;
+    }
+    if (url.scheme().isEmpty()) {
+        // In-document anchors: scroll instead of asking the browser to open a relative URL
+        if (url.hasFragment()) {
+            ui.chatView->scrollToAnchor(url.fragment());
+        }
+        return;
+    }
+    QDesktopServices::openUrl(url);
 }
 
 void MainWindow::onStop() {
@@ -1227,7 +1574,43 @@ void MainWindow::onTokenReady(const QString & piece) {
 }
 
 void MainWindow::onGenerationFinished(const QString & text, const ChatResult & result) {
-    finishAssistantHeader(); // Remove the "generating" marker
+    // A branch that produced no content at all (stopped before the first token, or the model
+    // emitted EOG immediately) is treated as "nothing happened": keep the old reply instead of
+    // replacing it with an empty assistant message.
+    if (m_branchBackupActive && text.isEmpty() && result.generated_tokens == 0) {
+        finishAssistantHeader();
+        bool saved = false;
+        restoreBranchBackup(saved);
+        appendChatHtml(QStringLiteral(
+            "<div style=\"color:%1;font-size:11px;margin:6px 0 14px 0;\">%2</div>")
+            .arg(Theme::css(Theme::palette().monitorWarn),
+                 I18n::t("未生成任何内容，已恢复修改前的对话。")));
+        setGenerating(false);
+        statusBar()->showMessage(saved ? I18n::t("未生成回复，已恢复修改前的对话")
+                                       : I18n::t("未生成回复，已恢复修改前的对话，但会话保存失败"),
+                                 saved ? 5000 : 8000);
+        scrollChatToBottom();
+        if (m_selfTest && !m_closing) {
+            selfTestFinish(false, "branch produced no reply");
+        }
+        return;
+    }
+
+    // The branch (if any) is committed: the request completed, so the old reply is intentionally gone.
+    m_branchBackup.clear();
+    m_branchBackupTitle.clear();
+    m_branchBackupActive = false;
+
+    // The reply about to be appended becomes m_history[m_history.size()]; give its header the
+    // regenerate action for that index. On failure no message is appended, so no action is added.
+    ChatMessage assistantMsg{"assistant", text.toStdString()};
+    assistantMsg.timestampMs = m_assistantTimestampMs > 0
+                                   ? m_assistantTimestampMs
+                                   : QDateTime::currentMSecsSinceEpoch();
+    const QString actionUrl = QStringLiteral("qllama://regenerate/%1?h=%2")
+                                  .arg(m_history.size())
+                                  .arg(messageLinkToken(assistantMsg));
+    finishAssistantHeader(actionUrl); // Remove the "generating" marker
 
     // Replace the streamed raw text (everything from the start position to the end of the document) with Markdown rendering;
     // the assistant message is left-aligned: the bubble hugs the content width
@@ -1249,10 +1632,6 @@ void MainWindow::onGenerationFinished(const QString & text, const ChatResult & r
 
     // Always append the assistant message (including empty replies) to keep the conversation history symmetric; empty content is skipped when rendering.
     // Reuse the header creation timestamp so rebuilding the chat does not turn it into "current time".
-    ChatMessage assistantMsg{"assistant", text.toStdString()};
-    assistantMsg.timestampMs = m_assistantTimestampMs > 0
-                                   ? m_assistantTimestampMs
-                                   : QDateTime::currentMSecsSinceEpoch();
     m_history.append(assistantMsg);
     m_assistantTimestampMs = 0;
     // Stats line (replaces the divider): generated tokens, speed, tokens decoded this round
@@ -1325,6 +1704,31 @@ void MainWindow::onGenerationFinished(const QString & text, const ChatResult & r
                 rebuildChatView();
                 qInfo().noquote() << "THEMESWITCH:" << m_config.theme;
             }
+            // Debug: with QLLAMA_TEST_REGENERATE=1, exercise the message-level regenerate path
+            // (including the qllama:// anchor handler) before the normal follow-up rounds.
+            if (qEnvironmentVariableIsSet("QLLAMA_TEST_REGENERATE")) {
+                const int index = m_history.size() - 1;
+                const QString href = messageActionUrl(QStringLiteral("regenerate"), index);
+                qInfo().noquote() << "SELFTEST regenerate:" << index;
+                QTimer::singleShot(300, this, [this, href] {
+                    // No direct-call fallback: a failed real click must fail the self-test, otherwise
+                    // a regression in QTextBrowser's link pipeline could hide behind the action logic.
+                    if (!clickChatAnchor(ui.chatView, href)) {
+                        selfTestFinish(false, "regenerate anchor not clickable: " + href);
+                        return;
+                    }
+                    qInfo().noquote() << "SELFTEST regenerate: clicked" << href;
+                });
+                return;
+            }
+            // Debug: with QLLAMA_TEST_EDIT=1, exercise the edit branch without opening the input dialog.
+            if (qEnvironmentVariableIsSet("QLLAMA_TEST_EDIT")) {
+                qInfo().noquote() << "SELFTEST edit: 0";
+                QTimer::singleShot(300, this, [this] {
+                    applyUserMessageEdit(0, QStringLiteral("Say hello in exactly two words."));
+                });
+                return;
+            }
             // Second round verifies incremental KV reuse for a long conversation
             QTimer::singleShot(500, this, [this] { selfTestAsk("你刚才说了什么？"); });
         } else if (m_selfTestTurn == 2) {
@@ -1342,7 +1746,7 @@ void MainWindow::onGenerationFinished(const QString & text, const ChatResult & r
 }
 
 void MainWindow::onGenerationFailed(const QString & err) {
-    finishAssistantHeader(); // Remove the "generating" marker
+    finishAssistantHeader(); // Remove the "generating" marker; no history entry is created
     // On failure, discard the partial reply already streamed but not written to history, keeping UI and history consistent
     QTextCursor cur(ui.chatView->document());
     const int docEnd = ui.chatView->document()->characterCount() - 1;
@@ -1353,11 +1757,26 @@ void MainWindow::onGenerationFailed(const QString & err) {
     }
     m_assistantStartPos = -1;
     m_assistantTimestampMs = 0;
+
+    // A failed branch request must not permanently destroy the reply (and later turns) that the
+    // user asked to replace: restore the snapshot taken before the history was truncated.
+    bool restoredSaved = false;
+    const bool restoredBranch = restoreBranchBackup(restoredSaved);
+
+    QString failure = I18n::t("生成失败：%1").arg(err.toHtmlEscaped());
+    if (restoredBranch) {
+        failure += QStringLiteral("<br>") + I18n::t("已恢复修改前的对话。");
+    }
     appendChatHtml(QStringLiteral("<div style=\"color:%1;margin:6px 0;\">%2</div>")
-                            .arg(Theme::css(Theme::palette().errorText),
-                                 I18n::t("生成失败：%1").arg(err.toHtmlEscaped())));
+                            .arg(Theme::css(Theme::palette().errorText), failure));
     setGenerating(false);
-    statusBar()->showMessage(I18n::t("生成失败"));
+    if (!restoredBranch) {
+        statusBar()->showMessage(I18n::t("生成失败"));
+    } else if (restoredSaved) {
+        statusBar()->showMessage(I18n::t("生成失败，已恢复修改前的对话"));
+    } else {
+        statusBar()->showMessage(I18n::t("生成失败，已恢复修改前的对话，但会话保存失败"), 8000);
+    }
     scrollChatToBottom();
     if (m_selfTest && !m_closing) {
         selfTestFinish(false, "generation failed: " + err);
@@ -1459,7 +1878,7 @@ void MainWindow::appendChatHtml(const QString & html) {
 }
 
 void MainWindow::appendUserMessage(const QString & text, const QStringList & imagePaths,
-                                   qint64 timestampMs) {
+                                   qint64 timestampMs, int messageIndex) {
     // User messages right-aligned: name + avatar on the right, bubble hugging the content width.
     // Structure: one 100%-wide table; both the header row and the bubble row are right-aligned cells —
     // div text-align is unreliable in QTextDocument (when in the same block as a table it gets
@@ -1468,14 +1887,22 @@ void MainWindow::appendUserMessage(const QString & text, const QStringList & ima
     const QString avatar = avatarDataUri(":/assets/icons/user-white.svg",
                                          t.avatarUser1, t.avatarUser2, 128);
     const QString timeStr = messageTimeText(timestampMs);
+    // messageIndex >= 0 adds an "edit" link carrying the message identity token; callers that
+    // only render static content pass -1.
+    const QString actionUrl = messageActionUrl(QStringLiteral("edit"), messageIndex);
+    const QString action = actionUrl.isEmpty()
+        ? QString()
+        : QStringLiteral(" <a href=\"%1\" style=\"color:%2;text-decoration:none;font-size:11px;\">%3</a>&nbsp;")
+              .arg(actionUrl, Theme::css(t.link), I18n::t("编辑"));
     const QString headerRow = QStringLiteral(
         "<tr><td align=\"right\" style=\"padding:14px 0 6px 0;\">"
-        "<span style=\"color:%1;font-size:11px;margin-right:8px;\">%2</span>"
+        "<span style=\"color:%1;font-size:11px;\">%2</span>&nbsp;"
         "<b style=\"color:%3;\">%5</b>"
+        "%6"
         "<img src=\"%4\" width=\"26\" height=\"26\" style=\"vertical-align:middle;margin-left:8px;\">"
         "</td></tr>")
         .arg(Theme::css(t.textMuted), timeStr, Theme::css(t.userName), avatar,
-             I18n::t("你"));
+             I18n::t("你"), action);
 
     QString bodyRows;
     // Image row (right-aligned)
@@ -1715,7 +2142,8 @@ void MainWindow::rebuildChatView() {
         }
         return;
     }
-    for (const ChatMessage & m : m_history) {
+    for (int i = 0; i < m_history.size(); i++) {
+        const ChatMessage & m = m_history[i];
         QString content = QString::fromStdString(m.content);
         if (m.role == "user") {
             content.remove(QStringLiteral("<__media__>")); // Image markers are not displayed
@@ -1723,9 +2151,12 @@ void MainWindow::rebuildChatView() {
             for (const auto & p : m.imagePaths) {
                 images << QString::fromStdString(p);
             }
-            appendUserMessage(content.trimmed(), images, m.timestampMs);
+            appendUserMessage(content.trimmed(), images, m.timestampMs, i);
         } else if (m.role == "assistant") {
-            appendChatHtml(assistantHeaderHtml(false, m.timestampMs));
+            // The first message has no preceding prompt, so it gets no regenerate action.
+            const QString actionUrl = i > 0 ? messageActionUrl(QStringLiteral("regenerate"), i)
+                                            : QString();
+            appendChatHtml(assistantHeaderHtml(false, m.timestampMs, actionUrl));
             if (!content.isEmpty()) {
                 appendChatHtml(assistantBubbleHtml(Markdown::toHtml(content)));
             }
@@ -1770,7 +2201,7 @@ void MainWindow::appendAssistantHeader() {
 
 // After generation ends (success/failure/stop): remove the "generating" marker from the header,
 // and correct the body start position in the document for the header length change
-void MainWindow::finishAssistantHeader() {
+void MainWindow::finishAssistantHeader(const QString & actionUrl) {
     const int docEnd = ui.chatView->document()->characterCount() - 1;
     if (m_assistantHeaderStart < 0 || m_assistantHeaderEnd < m_assistantHeaderStart
         || m_assistantHeaderEnd > docEnd) {
@@ -1782,7 +2213,7 @@ void MainWindow::finishAssistantHeader() {
     hc.setPosition(m_assistantHeaderStart);
     hc.setPosition(m_assistantHeaderEnd, QTextCursor::KeepAnchor);
     hc.removeSelectedText();
-    hc.insertHtml(assistantHeaderHtml(false, m_assistantTimestampMs));
+    hc.insertHtml(assistantHeaderHtml(false, m_assistantTimestampMs, actionUrl));
     const int newEnd = hc.position();
     m_assistantStartPos += newEnd - m_assistantHeaderEnd;
     m_assistantHeaderEnd = newEnd;
@@ -1846,6 +2277,17 @@ void MainWindow::closeEvent(QCloseEvent * event) {
         QThread::msleep(5);
     }
     QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents); // Dispatch the final batch of result signals
+
+    // If a branch request is still active (the worker did not finish within the wait window),
+    // restore the pre-branch snapshot before saving so closing cannot persist a truncated chat.
+    if (m_branchBackupActive) {
+        m_history = m_branchBackup;
+        m_sessionTitle = m_branchBackupTitle;
+        m_branchBackup.clear();
+        m_branchBackupTitle.clear();
+        m_branchBackupActive = false;
+        m_sessionDirty = true;
+    }
 
     // Save the current session after the results are persisted; on save failure the user must explicitly choose whether to discard changes.
     if (!saveCurrentSession(false)) {
