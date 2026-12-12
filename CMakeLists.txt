@@ -68,6 +68,10 @@ add_executable(qllama MACOSX_BUNDLE
     src/ui/ConfigDialog.h
     src/chat/ChatWorker.cpp
     src/chat/ChatWorker.h
+    src/chat/ImageHistory.cpp
+    src/chat/ImageHistory.h
+    src/chat/ImageScaling.cpp
+    src/chat/ImageScaling.h
     src/common/I18n.cpp
     src/common/I18n.h
     src/common/ModelFiles.cpp
@@ -118,6 +122,8 @@ target_link_libraries(qllama_smoke PRIVATE llamacpp_deps)
 enable_testing()
 add_executable(qllama_tests
     tests/core_tests.cpp
+    src/chat/ImageHistory.cpp
+    src/chat/ImageScaling.cpp
     src/chat/Markdown.cpp
     src/common/I18n.cpp
     src/common/ModelFiles.cpp

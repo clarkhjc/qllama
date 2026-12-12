@@ -1,9 +1,31 @@
 #include "chat/ChatWorker.h"
+#include "chat/ImageHistory.h"
+#include "chat/ImageScaling.h"
 
 #include <algorithm>
 #include <exception>
 
 namespace {
+
+// Images are downscaled before mtmd loads them. This reduces both the vision encode cost
+// and (for dynamic-resolution projectors) the number of image tokens in the context.
+constexpr int kImageMaxSide = 1280;
+
+void prepareImages(std::vector<ChatMessage> & messages, const ChatOptions & opts, bool hasVision) {
+    // Older images become text so they no longer occupy the vision context. The first
+    // such turn still triggers a full KV recompute because the previous KV holds media.
+    ImageHistory::demoteOlderImages(messages, opts.history_image_turns);
+    if (!hasVision) {
+        return;
+    }
+    for (ChatMessage & message : messages) {
+        for (std::string & path : message.imagePaths) {
+            path = ImageScaling::scaledPath(QString::fromStdString(path), kImageMaxSide)
+                       .toStdString();
+        }
+    }
+}
+
 // Check whether the byte sequence is complete UTF-8 (no truncated multi-byte sequence at the end)
 bool isCompleteUtf8(const std::string & s) {
     if (s.empty()) {
@@ -78,6 +100,7 @@ void ChatWorker::generate(const QVector<ChatMessage> & history, const ChatOption
     for (const ChatMessage & m : history) {
         msgs.push_back(m);
     }
+    prepareImages(msgs, opts, m_chat.hasVision());
 
     std::string fullText;
     std::string pending; // Buffer for incomplete UTF-8 sequences to avoid replacement characters in streaming display

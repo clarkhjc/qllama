@@ -31,6 +31,7 @@ struct ChatOptions {
     int32_t  n_gpu_layers = -1;                // Layers offloaded to GPU: -1 = all, 0 = CPU only
     int32_t  n_threads    = 0;                 // CPU threads: 0 = automatic
     std::string mmprojPath;                    // Optional: multimodal projection model (GGUF containing "mmproj"); enables sending images
+    int32_t  image_max_tokens = 768;           // Per-image visual token cap; 0 = model default (dynamic-resolution models only)
     // -- Applied during generation --
     int32_t  n_predict    = 2048;              // Maximum tokens per reply
     float    temperature  = 0.70f;
@@ -40,6 +41,7 @@ struct ChatOptions {
     uint32_t seed         = LLAMA_DEFAULT_SEED; // LLAMA_DEFAULT_SEED = random seed
     bool     enable_thinking = false;          // Whether to allow the model's thinking mode (supported by Qwen3 and others)
     bool     auto_trim      = true;            // Automatically omit older messages when the context is full
+    int32_t  history_image_turns = 1;          // Keep images only in the newest N user messages; older images become text
 };
 
 // Statistics for a single generation
@@ -179,4 +181,5 @@ private:
     std::vector<llama_token> m_decodedTokens; // Token sequence actually written to the KV by the text-only path
     size_t      m_kvSize = 0;
     bool        m_kvHasMedia = false; // Whether the KV contains image embeddings (their token count cannot be estimated from text)
+    int32_t     m_imageTokenReserve = 1280; // Conservative token budget per image used by the prompt-size estimator
 };

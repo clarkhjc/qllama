@@ -149,6 +149,14 @@ bool LlamaChat::load(const std::string & modelPath, const ChatOptions & opts, st
 
         mtmd_context_params mtmdParams = mtmd_context_params_default();
         mtmdParams.print_timings = false;
+        if (opts.image_max_tokens > 0) {
+            // Dynamic-resolution projectors (Qwen-VL etc.) resize the image to fit this token cap;
+            // fixed-resolution projectors ignore it.
+            mtmdParams.image_max_tokens = opts.image_max_tokens;
+            if (mtmdParams.image_min_tokens > opts.image_max_tokens) {
+                mtmdParams.image_min_tokens = opts.image_max_tokens;
+            }
+        }
         // Vision models with non-causal attention require the whole image to be decoded in a single ubatch
         const mtmd_memory_usage mem = mtmd_get_memory_usage(opts.mmprojPath.c_str(), mtmdParams);
         const int n_ubatch = (int) llama_n_ubatch(m_ctx);
@@ -156,6 +164,7 @@ bool LlamaChat::load(const std::string & modelPath, const ChatOptions & opts, st
             mtmdParams.image_max_tokens = n_ubatch;
             mtmdParams.image_min_tokens = std::min(mtmdParams.image_min_tokens, n_ubatch);
         }
+        m_imageTokenReserve = mtmdParams.image_max_tokens > 0 ? mtmdParams.image_max_tokens : 1280;
 
         m_mtmd.reset(mtmd_init_from_file(opts.mmprojPath.c_str(), m_model, mtmdParams));
         if (!m_mtmd) {
@@ -195,6 +204,7 @@ void LlamaChat::unload() {
     m_kvSize = 0;
     m_nCtx = 0;
     m_kvHasMedia = false;
+    m_imageTokenReserve = 1280;
     m_decodedText.clear();
     m_decodedTokens.clear();
     if (m_ctx) {
@@ -442,8 +452,9 @@ int32_t LlamaChat::estimatePromptTokens(const std::string & text) const {
         return INT32_MAX / 2;
     }
     int32_t total = n + (llama_vocab_get_add_bos(vocab) ? 1 : 0);
-    // The image token count depends on the projection model; reserve a conservative value to avoid decode failure from underestimation
-    total += (int32_t) countOccurrences(text, mtmd_default_marker()) * 1280;
+    // The image token count depends on the projection model; reserve the effective per-image cap to avoid
+    // decode failure from underestimation (1280 when no explicit cap is configured).
+    total += (int32_t) countOccurrences(text, mtmd_default_marker()) * m_imageTokenReserve;
     return total;
 }
 

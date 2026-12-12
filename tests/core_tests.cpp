@@ -1,3 +1,5 @@
+#include "chat/ImageHistory.h"
+#include "chat/ImageScaling.h"
 #include "chat/Markdown.h"
 #include "common/I18n.h"
 #include "common/ModelFiles.h"
@@ -8,6 +10,9 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -233,6 +238,77 @@ void testSessionRejectsUnsafeIds() {
     check(store.sessions().isEmpty(), "unsafe ids must not enter the session index");
 }
 
+void testImageScaling() {
+    QTemporaryDir tmp;
+    check(tmp.isValid(), "temporary directory must be created for image scaling test");
+    if (!tmp.isValid()) {
+        return;
+    }
+
+    QImage large(2000, 1000, QImage::Format_RGB32);
+    large.fill(Qt::red);
+    const QString source = tmp.filePath(QStringLiteral("source.png"));
+    check(large.save(source, "PNG"), "large test image must be writable");
+
+    const QString cacheDir = tmp.filePath(QStringLiteral("cache"));
+    const QString scaled = ImageScaling::scaledPath(source, 1280, cacheDir);
+    check(scaled != source, "large images must be replaced by a cached copy");
+    check(QFileInfo::exists(scaled), "the scaled copy must exist on disk");
+
+    QImageReader reader(scaled);
+    const QSize size = reader.size();
+    check(size.isValid() && qMax(size.width(), size.height()) <= 1280,
+          "the scaled copy must have a long edge of at most 1280 px");
+    check(qAbs(size.width() - 1280) <= 1 && qAbs(size.height() - 640) <= 1,
+          "the scaled copy must preserve the aspect ratio");
+    check(ImageScaling::scaledPath(source, 1280, cacheDir) == scaled,
+          "a second call must reuse the cached copy");
+
+    QImage small(100, 50, QImage::Format_RGB32);
+    small.fill(Qt::blue);
+    const QString smallPath = tmp.filePath(QStringLiteral("small.png"));
+    check(small.save(smallPath, "PNG"), "small test image must be writable");
+    check(ImageScaling::scaledPath(smallPath, 1280, cacheDir) == smallPath,
+          "images within the limit must not be re-encoded");
+}
+
+void testImageHistoryDemotion() {
+    const std::string marker = mtmd_default_marker();
+    std::vector<ChatMessage> messages = {
+        {"user", marker + "first", {"/tmp/a.png"}},
+        {"assistant", "ok", {}},
+        {"user", "text only", {}},
+        {"assistant", "ok", {}},
+        {"user", marker + marker + "current", {"/tmp/b.png", "/tmp/c.png"}},
+    };
+
+    ImageHistory::demoteOlderImages(messages, 1);
+    check(messages[0].imagePaths.empty(), "older images must be dropped from the request");
+    check(messages[0].content.find(marker) == std::string::npos,
+          "older image markers must be replaced with text");
+    check(messages[0].content.find("a.png") != std::string::npos,
+          "the placeholder must retain the image name");
+    check(messages[4].imagePaths.size() == 2, "the newest message must keep its images");
+    check(messages[4].content.find(marker) != std::string::npos,
+          "the newest message must keep its media markers");
+
+    // keepTurns is clamped to at least 1, so the current image is never demoted.
+    std::vector<ChatMessage> clamped = {
+        {"user", marker + "current", {"/tmp/only.png"}},
+    };
+    ImageHistory::demoteOlderImages(clamped, 0);
+    check(clamped[0].imagePaths.size() == 1, "keepTurns=0 must still keep the current image");
+
+    // Malformed history with stray markers: replace them too, even without matching paths.
+    std::vector<ChatMessage> malformed = {
+        {"user", marker + marker + "hello", {}},
+        {"user", "current", {}},
+    };
+    ImageHistory::demoteOlderImages(malformed, 1);
+    check(malformed[0].content.find(marker) == std::string::npos,
+          "stray media markers must also be replaced");
+}
+
 void testSessionInputHistoryMigration() {
     // Sessions saved before input history existed have no "inputHistory" field; the input box must
     // still recall their prompts, derived from the user messages that compression has not removed.
@@ -416,6 +492,8 @@ int main(int argc, char ** argv) {
     testSessionRoundTrip();
     testSessionRemove();
     testSessionRejectsUnsafeIds();
+    testImageScaling();
+    testImageHistoryDemotion();
     testSessionInputHistoryMigration();
     testInputHistoryRules();
     testI18nUniqueTranslations();

@@ -44,7 +44,8 @@ ConfigDialog::ConfigDialog(const AppConfig & config, QWidget * parent) : QDialog
     // Center form labels vertically against their fields. QFormLayout gives labels only
     // their sizeHint height, so taller spin boxes look top-aligned even with AlignVCenter.
     // Giving each label the field's height makes the label text center in the same row.
-    for (QFormLayout * form : {ui.basicFormLayout, ui.samplingLayout, ui.perfLayout}) {
+    for (QFormLayout * form : {ui.basicFormLayout, ui.imageOptionsLayout, ui.samplingLayout,
+                               ui.perfLayout}) {
         form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
         for (int row = 0; row < form->rowCount(); ++row) {
             QLayoutItem * labelItem = form->itemAt(row, QFormLayout::LabelRole);
@@ -60,6 +61,7 @@ ConfigDialog::ConfigDialog(const AppConfig & config, QWidget * parent) : QDialog
     const QList<QAbstractSpinBox *> spinBoxes = {
         ui.tempSpin, ui.ctxSpin, ui.nPredictSpin, ui.topKSpin, ui.topPSpin, ui.minPSpin,
         ui.gpuLayersSpin, ui.batchSpin, ui.threadsSpin,
+        ui.imageTokensSpin, ui.imageHistoryTurnsSpin,
     };
     for (QAbstractSpinBox * spin : spinBoxes) {
         spin->setMaximumWidth(360);
@@ -89,6 +91,8 @@ ConfigDialog::ConfigDialog(const AppConfig & config, QWidget * parent) : QDialog
     ui.gpuLayersSpin->setValue(config.chat.n_gpu_layers);
     ui.batchSpin->setValue((int) config.chat.n_batch);
     ui.threadsSpin->setValue(config.chat.n_threads);
+    ui.imageTokensSpin->setValue(config.chat.image_max_tokens);
+    ui.imageHistoryTurnsSpin->setValue(config.chat.history_image_turns);
     const bool seedRandom = config.chat.seed == LLAMA_DEFAULT_SEED;
     ui.seedRandomCheck->setChecked(seedRandom);
     ui.seedSpin->setEnabled(!seedRandom);
@@ -208,6 +212,8 @@ AppConfig ConfigDialog::config() const {
     o.enable_thinking = ui.thinkCheck->isChecked();
     o.auto_trim       = ui.autoTrimCheck->isChecked();
     o.mmprojPath      = ui.mmprojEdit->text().trimmed().toStdString();
+    o.image_max_tokens    = ui.imageTokensSpin->value();
+    o.history_image_turns = ui.imageHistoryTurnsSpin->value();
     return c;
 }
 

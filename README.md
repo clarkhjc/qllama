@@ -8,7 +8,7 @@ to the **llama.cpp 0.9.0** C API. Metal accelerated, streaming and fully offline
 - Streaming Markdown chat: token-by-token output with syntax-highlighted code blocks, theme-aware tables, quotes and task lists
 - KV reuse for long chats; automatic omission of older messages when the context fills up, or one-click compression into a summary
 - Message-level edit / regenerate: branch from any user or assistant message and reuse the shared KV prefix instead of recomputing the whole conversation
-- Multimodal image Q&A after loading an mmproj projector (multiple images per message)
+- Multimodal image Q&A after loading an mmproj projector (multiple images per message; images are downscaled to a 1280 px long edge, capped in visual tokens, and older images become text to save context)
 - Multi-session management: new / switch / rename / delete, auto-saved and restored on launch; export to Markdown or JSON
 - Hugging Face model manager: search and download GGUF files (automatic fallback to a mirror)
 - Three themes (light / dark / pink) and live Chinese / English switching
